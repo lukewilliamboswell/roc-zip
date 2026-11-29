@@ -115,7 +115,7 @@ max_inflate_ratio = 1032
 
 # The central directory so far: the records, how many there are, and the
 # archive offset where the next local header goes.
-Directory : { offset : U64, central : List(U8), count : U64 }
+WriteDirectory : { offset : U64, central : List(U8), count : U64 }
 
 Zip := [].{
 
@@ -209,7 +209,35 @@ Zip := [].{
 	## An archive being written one entry at a time; see [Zip.writer]. It holds
 	## the central directory written so far and the paths already used, never an
 	## entry's content.
-	Writer :: { compression : Compression, paths : Set(Str), dir : Directory }
+	Writer :: { compression : Compression, paths : Set(Str), dir : WriteDirectory, workspace : Deflate.ShortCompressor }
+
+	## A ZIP directory read by [Zip.read_directory], bound to its source
+	## bytes and containing unique paths in central-directory order.
+	##
+	## `directory.entries()` lists its [Zip.Entry] records. To write those
+	## records with fresh headers, call `directory.repack(select, compression)`.
+	## `select` receives the original zero-based index and entry, and returns
+	## `Keep` to copy its stored data,
+	## `Replace(content)` to write new bytes under the same path, or `Remove`
+	## to omit it. Repacking returns the ZIP bytes or a `CannotCopy` or
+	## `CannotWrite` error from the underlying archive operations.
+	## Use `directory.repack_all(compression)` to keep every entry.
+	## Use `directory.repack_cursor(compression)` to get the same bytes one
+	## chunk at a time.
+	Directory : IndexedDirectory
+
+	## A validated directory with unique paths under ASCII case folding.
+	AsciiCaselessDirectory : CaselessDirectory
+
+	## The position of a streaming repack of a [Zip.Directory].
+	##
+	## Call `cursor.next(select)` with the same selector used for a bulk repack.
+	## Call `cursor.next_keep()` to keep the next entry.
+	## The result is the next retained entry's bytes and the advanced cursor,
+	## or the final central directory chunk. The cursor reports `NoMore` after
+	## that chunk, and reports `CannotCopy` or `CannotWrite` at the entry
+	## where the underlying operation fails.
+	RepackCursor : DirectoryCursor
 
 	## A modification time as a ZIP header records it: the MS-DOS date and time
 	## fields, in local time with no zone, to two seconds, from 1980 to 2107.
@@ -389,26 +417,106 @@ Zip := [].{
 	entries : List(U8) -> Try(List(Entry), ExtractError)
 	entries = |bytes| {
 		location = find_central_directory(bytes)?
-		# The count is the archive's claim. Each record takes at least 46
-		# bytes, so the bytes after the directory's start bound the real one.
-		room = bytes.len().minus_saturated(location.offset) // central_header_len
-		capacity = location.count.min(room)
-		var $index = List.with_capacity(capacity)
-		var $paths = Set.with_capacity(capacity)
-		var $offset = location.offset
-		var $remaining = location.count
-		while $remaining > 0 {
-			record = read_central_record(bytes, $offset)?
-			path = record.entry.path
-			if $paths.contains(path) {
-				return Err(DuplicatePath(path))
-			}
-			$paths = $paths.insert(path)
-			$index = $index.append(record.entry)
-			$offset = record.next
-			$remaining = $remaining - 1
+		found = scan_records(
+			bytes,
+			location,
+			no_entry_observer,
+			|capacity| Ok(Set.with_capacity(capacity)),
+			read_filename,
+			|entry, _| entry,
+			|paths, _, path, position, _| {
+				inserted = paths.insert(path)
+				if (inserted.len() == position) Err(IndexCollision({ at: position, path })) else Ok(inserted)
+			},
+		)
+		match found {
+			Ok({ records, .. }) => Ok(records)
+			Err(CannotRead(error)) => Err(error)
+			Err(IndexCollision({ path, .. })) => Err(DuplicatePath(path))
+			Err(IndexUnavailable) => crash "roc-zip bug: exact path index unavailable"
 		}
-		Ok($index)
+	}
+
+	## Read [Zip.entries] and retain their source bytes in a [Zip.Directory].
+	read_directory : List(U8) -> Try(Directory, ExtractError)
+	read_directory = |bytes| {
+		records = Zip.entries(bytes)?
+		Ok(IndexedDirectory.{ bytes, storage: Records(records) })
+	}
+
+	## Read a directory with ASCII-case-insensitive lookup. The observer can
+	## record a validation issue using the entry's filename byte count,
+	## method and two declared sizes. Its first issue is returned separately
+	## from ZIP validation.
+	##
+	## A case alias returns the first alias position and the fully validated
+	## exact-path directory. A structural error or exact duplicate reported
+	## by the exact-path reader takes priority over the alias.
+	read_ascii_caseless_directory : List(U8), (U64, Method, U64, U64 -> Try({}, issue)) -> Try({ directory : AsciiCaselessDirectory, validation : EntryValidation(issue) }, [CannotRead(ExtractError), CaseClash({ directory : Directory, at : U64 })])
+	read_ascii_caseless_directory = |bytes, observe| {
+		match read_caseless_records(bytes, ObserveEntries(observe)) {
+			Ok({ records, index, validation }) => {
+				directory = IndexedDirectory.{ bytes, storage: Records(records) }
+				Ok({ directory: CaselessDirectory.{ directory, index }, validation })
+			}
+			Err(CannotRead(error)) => Err(CannotRead(error))
+			Err(IndexCollision({ at, .. })) => {
+				directory = Zip.read_directory(bytes) ? CannotRead
+				Err(CaseClash({ directory, at }))
+			}
+			Err(IndexUnavailable) => crash "roc-zip bug: keyed ASCII-caseless index unavailable"
+		}
+	}
+
+	## Validate the same archive as [Zip.read_ascii_caseless_directory].
+	## Where the ordinal index fits, keep the central offsets instead of
+	## the entries. Accessing an entry reads that validated record again.
+	read_ascii_caseless_offset_directory : List(U8), (U64, Method, U64, U64 -> Try({}, issue)) -> Try({ directory : AsciiCaselessDirectory, validation : EntryValidation(issue) }, [CannotRead(ExtractError), CaseClash({ directory : Directory, at : U64 })])
+	read_ascii_caseless_offset_directory = |bytes, observe| {
+		location = find_central_directory(bytes) ? CannotRead
+		match scan_records(
+			bytes,
+			location,
+			ObserveEntries(observe),
+			new_ordinal_index,
+			read_filename_length,
+			|_, offset| offset,
+			|slots, offsets, length, position, name_start| {
+				hash = ordinal_hash_at(bytes, name_start, length)
+				admit_ordinal_matching(
+					slots,
+					position,
+					hash,
+					bytes,
+					offsets,
+					{ start: name_start, length },
+					|source, name| read_filename(source, name.start, name.length) ?? crash "roc-zip bug: invalid validated filename",
+					|source, records, at, name| offset_raw_name_matches(source, records, at, name.start, name.length),
+				)
+			},
+		) {
+			Ok({ records, index, validation }) => {
+				directory = IndexedDirectory.{ bytes, storage: Offsets(records) }
+				Ok({ directory: CaselessDirectory.{ directory, index: Ordinals(index) }, validation })
+			}
+			Err(CannotRead(error)) => Err(CannotRead(error))
+			Err(IndexCollision({ at, .. })) => {
+				directory = Zip.read_directory(bytes) ? CannotRead
+				Err(CaseClash({ directory, at }))
+			}
+			Err(IndexUnavailable) => match read_caseless_keyed_records(bytes, location, ObserveEntries(observe)) {
+				Ok({ records, index, validation }) => {
+					directory = IndexedDirectory.{ bytes, storage: Records(records) }
+					Ok({ directory: CaselessDirectory.{ directory, index }, validation })
+				}
+				Err(CannotRead(error)) => Err(CannotRead(error))
+				Err(IndexCollision({ at, .. })) => {
+					directory = Zip.read_directory(bytes) ? CannotRead
+					Err(CaseClash({ directory, at }))
+				}
+				Err(IndexUnavailable) => crash "roc-zip bug: keyed ASCII-caseless index unavailable"
+			}
+		}
 	}
 
 	## Inflate one entry from [Zip.entries], within `limits`.
@@ -466,12 +574,8 @@ Zip := [].{
 	## ```
 	compressed : List(U8), Entry -> Try(Compressed, ExtractError)
 	compressed = |bytes, entry| {
-		data = stored_bytes(bytes, entry)?
-		if entry.method == Stored and entry.compressed_size != entry.uncompressed_size {
-			Err(SizeMismatch({ path: entry.path, declared: entry.uncompressed_size }))
-		} else {
-			Ok({ entry, bytes: data })
-		}
+		check_copy_source(bytes.len(), entry)?
+		Ok({ entry, bytes: bytes.sublist({ start: entry.data_offset, len: entry.compressed_size }) })
 	}
 
 	## Start an archive written one entry at a time. Each [Zip.add] returns
@@ -496,6 +600,7 @@ Zip := [].{
 		compression: options.compression,
 		paths: Set.empty(),
 		dir: { offset: 0, central: [], count: 0 },
+		workspace: Deflate.short_compressor(),
 	}
 
 	## Write one entry: its local header, name, extra field and data, as one
@@ -510,36 +615,41 @@ Zip := [].{
 	## symbolic link is a file holding its target.
 	add : Writer, [Content(ZipEntry), Copied(Compressed), File(Zip.FileEntry), Directory(Zip.DirectoryEntry), SymbolicLink(Zip.SymbolicLinkEntry)] -> Try({ writer : Writer, chunk : List(U8) }, CreateError)
 	add = |w, item| {
-		source = match item {
-			Content(entry) => Fresh(content_pending(entry))
-			File(file) => Fresh(file_pending(file))
-			Directory(directory) => Fresh(directory_pending(directory))
-			SymbolicLink(link) => Fresh(link_pending(link))
-			Copied(copy) => Copy(copy)
-		}
-		path = match source {
-			Fresh(entry) => entry.path
-			Copy(copy) => copy.entry.path
-		}
-		paths = check_path(w.paths, path)?
-		written = match source {
-			Fresh(entry) => {
-				capacity = local_header_len + path.count_utf8_bytes() + 20 + content_capacity(entry.content.len(), w.compression)
-				append_content(w.dir, entry, w.compression, List.with_capacity(capacity))
-			}
-			Copy(copy) => append_copied(w.dir, copy, [])
-		}
-		Ok({
-			writer: { compression: w.compression, paths, dir: written.dir },
-			chunk: written.out,
-		})
+		written = match item {
+			Content(entry) => write_pending(w, content_pending(entry))
+			File(file) => write_pending(w, file_pending(file))
+			Directory(directory) => write_pending(w, directory_pending(directory))
+			SymbolicLink(link) => write_pending(w, link_pending(link))
+			Copied(copy) => Zip.add_copied_into(w, copy, [])
+		}?
+		Ok({ writer: written.writer, chunk: written.bytes })
+	}
+
+	## Compress and append a new entry to the archive bytes already written
+	## with this writer. Start with an empty list and append [Zip.finish]
+	## once all entries are written.
+	add_content_into : Writer, ZipEntry, List(U8) -> Try({ writer : Writer, bytes : List(U8) }, CreateError)
+	add_content_into = |{ compression, paths: existing_paths, dir, workspace }, entry, bytes| {
+		paths = check_path(existing_paths, entry.path)?
+		written = append_content(dir, content_pending(entry), compression, bytes)
+		Ok({ writer: { compression, paths, dir: written.dir, workspace }, bytes: written.out })
+	}
+
+	## Append a copied entry to the archive bytes already written with this
+	## writer, starting with an empty list. As with [Zip.add], the method,
+	## CRC, sizes and stored bytes are reused. Append [Zip.finish] once all
+	## entries are written.
+	add_copied_into : Writer, Compressed, List(U8) -> Try({ writer : Writer, bytes : List(U8) }, CreateError)
+	add_copied_into = |{ compression, paths: existing_paths, dir, workspace }, copy, bytes| {
+		paths = check_path(existing_paths, copy.entry.path)?
+		written = append_copied(dir, copy.entry, copy.bytes, 0, bytes)
+		Ok({ writer: { compression, paths, dir: written.dir, workspace }, bytes: written.out })
 	}
 
 	## The last chunk of the archive: the central directory, the ZIP64
 	## records when they are needed, and the end of central directory record.
 	finish : Writer -> List(U8)
-	finish = |w| {
-		dir = w.dir
+	finish = |{ dir, .. }| {
 		finish_into(dir, List.with_capacity(dir.central.len() + zip64_end_len + end_of_central_dir_len))
 	}
 
@@ -720,6 +830,262 @@ mode_meta = |mode, file_type, dos_attributes, modified|
 		NotRecorded => { host: host_msdos, external: dos_attributes, modified }
 	}
 
+CaselessDirectory :: { directory : IndexedDirectory, index : CaselessIndex }.{
+
+	## The validated original records and bytes used for writing again.
+	directory : CaselessDirectory -> Zip.Directory
+	directory = |source| source.directory
+
+	## The original zero-based position of the matching path.
+	position : CaselessDirectory, Str -> Try(U64, [KeyNotFound])
+	position = |source, name| match source.directory.storage {
+		Records(records) => caseless_position(source.index, records, name)
+		Offsets(offsets) => match source.index {
+			Ordinals(slots) => {
+				hash = ordinal_hash_at(name.to_utf8(), 0, name.count_utf8_bytes())
+				match ordinal_probe_matching(slots, hash, source.directory.bytes, offsets, name, offset_name_matches) {
+					Found(at) => Ok(at)
+					_ => Err(KeyNotFound)
+				}
+			}
+			Keyed(_) => crash "roc-zip bug: offset-backed directory has a keyed index"
+		}
+	}
+}
+
+## A ZIP directory bound to the archive it came from, in original order
+## with unique entry paths. Use [Zip.read_directory] to read one.
+IndexedDirectory :: { bytes : List(U8), storage : [Records(List(Zip.Entry)), Offsets(List(U64))] }.{
+
+	## The number of original entries, without reading them again.
+	count : IndexedDirectory -> U64
+	count = |source| match source.storage {
+		Records(records) => records.len()
+		Offsets(offsets) => offsets.len()
+	}
+
+	## An entry by its original zero-based position.
+	entry_at : IndexedDirectory, U64 -> Try(Zip.Entry, [OutOfBounds])
+	entry_at = |source, at| match source.storage {
+		Records(records) => records.get(at)
+		Offsets(offsets) => offsets.get(at).map_ok(|offset| entry_from_offset(source.bytes, offset))
+	}
+
+	## The entries, as listed by [Zip.entries].
+	entries : IndexedDirectory -> List(Zip.Entry)
+	entries = |source| match source.storage {
+		Records(records) => records
+		Offsets(offsets) => offsets.map(|offset| entry_from_offset(source.bytes, offset))
+	}
+
+	## Start writing a validated directory one chunk at a time.
+	repack_cursor : IndexedDirectory, Zip.Compression -> DirectoryCursor
+	repack_cursor = |source, compression| {
+		source,
+		compression,
+		at: 0,
+		dir: { offset: 0, central: [], count: 0 },
+	}
+
+	## Write each retained entry in its original order and with its original
+	## path. `Keep` copies the stored data as [Zip.add] does for `Copied`;
+	## `Replace` writes the new content, and `Remove` omits the entry.
+	repack : IndexedDirectory, (U64, Zip.Entry -> [Keep, Replace(List(U8)), Remove]), Zip.Compression -> Try(List(U8), [CannotCopy(Zip.ExtractError), CannotWrite(Zip.CreateError)])
+	repack = |source, select, compression| match source.storage {
+		Records(records) => repack_records(source.bytes, records, |_, entry| entry, select, compression)
+		Offsets(offsets) => repack_records(source.bytes, offsets, entry_from_offset, select, compression)
+	}
+
+	## Write every entry exactly as `repack(|_, _| Keep, compression)` would.
+	repack_all : IndexedDirectory, Zip.Compression -> Try(List(U8), [CannotCopy(Zip.ExtractError), CannotWrite(Zip.CreateError)])
+	repack_all = |source, compression| match source.storage {
+		Records(records) => repack_records(source.bytes, records, |_, entry| entry, |_, _| Keep, compression)
+		Offsets(offsets) => repack_offset_copies(source.bytes, offsets)
+	}
+}
+
+# Offsets can be decoded as the writer consumes them. Both representations
+# use the same reserve, selector, and writer operations in directory order.
+repack_records : List(U8), List(record), (List(U8), record -> Zip.Entry), (U64, Zip.Entry -> [Keep, Replace(List(U8)), Remove]), Zip.Compression -> Try(List(U8), [CannotCopy(Zip.ExtractError), CannotWrite(Zip.CreateError)])
+repack_records = |bytes, records, read_entry, select, compression| {
+	var $dir = { offset: 0, central: [], count: 0 }
+	var $out = List.with_capacity(bytes.len())
+	entry_count = records.len()
+	sample_at = entry_count // 4
+	var $at = 0.U64
+	for record in records {
+		if $at == sample_at and $dir.count == sample_at and entry_count >= 1024 {
+			$dir = reserve_repack_central($dir, sample_at, entry_count, bytes.len())
+		}
+		entry = read_entry(bytes, record)
+		written = match select($at, entry) {
+			Keep => {
+				check_path_length(entry.path) ? CannotWrite
+				check_copy_source(bytes.len(), entry) ? CannotCopy
+				append_copied($dir, entry, bytes, entry.data_offset, $out)
+			}
+			Replace(content) => {
+				check_path_length(entry.path) ? CannotWrite
+				append_content($dir, content_pending({ path: entry.path, content }), compression, $out)
+			}
+			Remove => { dir: $dir, out: $out }
+		}
+		$dir = written.dir
+		$out = written.out
+		$at = $at + 1
+	}
+	Ok(finish_into($dir, $out))
+}
+
+# Estimate from the first dense quarter. Sparse selections use ordinary
+# geometric growth and never reach this helper.
+reserve_repack_central : WriteDirectory, U64, U64, U64 -> WriteDirectory
+reserve_repack_central = |{ offset, central, count }, sample_at, entry_count, byte_count| {
+	mean_size = (central.len() + sample_at - 1) // sample_at
+	capacity = entry_count.times_saturated(mean_size).min(byte_count)
+	reserved = if (capacity > central.capacity()) central.reserve(capacity - central.len()) else central
+	{ offset, central: reserved, count }
+}
+
+repack_offset_copies : List(U8), List(U64) -> Try(List(U8), [CannotCopy(Zip.ExtractError), CannotWrite(Zip.CreateError)])
+repack_offset_copies = |bytes, offsets| {
+	var $dir = { offset: 0, central: [], count: 0 }
+	var $out = List.with_capacity(bytes.len())
+	entry_count = offsets.len()
+	sample_at = entry_count // 4
+	for offset in offsets {
+		if $dir.count == sample_at and entry_count >= 1024 {
+			$dir = reserve_repack_central($dir, sample_at, entry_count, bytes.len())
+		}
+		# The offset and bytes come from the same validated directory.
+		# Copy the valid name directly from that immutable source.
+		{ entry, .. } = read_central_with(bytes, offset, |source, start, length| Ok(source.sublist({ start, len: length }))) ?? crash "roc-zip bug: invalid validated entry offset"
+		name = entry.path
+		if name.is_empty() {
+			return Err(CannotWrite(EmptyPath("")))
+		}
+		# The decoder confirms the compressed range, and ZIP's U16
+		# name length fits the writer. Its stored-size check is separate.
+		if entry.method == Stored and entry.compressed_size != entry.uncompressed_size {
+			path = Str.from_utf8(name) ?? crash "roc-zip bug: invalid validated filename"
+			return Err(CannotCopy(SizeMismatch({ path, declared: entry.uncompressed_size })))
+		}
+		written = append_copied_bytes($dir, entry, name, bytes, entry.data_offset, $out)
+		$dir = written.dir
+		$out = written.out
+	}
+	Ok(finish_into($dir, $out))
+}
+
+# Each cursor advances monotonically through one validated directory.
+DirectoryCursor :: { source : IndexedDirectory, compression : Zip.Compression, at : U64, dir : WriteDirectory }.{
+
+	## Write the next retained entry or the final central directory chunk.
+	## The selector receives the original zero-based entry position.
+	## `NoMore` indicates that the directory chunk has already been emitted.
+	next : DirectoryCursor, (U64, Zip.Entry -> [Keep, Replace(List(U8)), Remove]) -> Try((List(U8), DirectoryCursor), [NoMore, CannotCopy(Zip.ExtractError), CannotWrite(Zip.CreateError)])
+	next = |{ source, compression, at, dir }, select| {
+		var $cursor = at
+		limit = source.count()
+		while $cursor < limit {
+			entry = source.entry_at($cursor) ?? crash "ZIP cursor index is out of bounds"
+			action = select($cursor, entry)
+			$cursor = $cursor + 1
+			match action {
+				Remove => {}
+				Keep => {
+					check_path_length(entry.path) ? CannotWrite
+					check_copy_source(source.bytes.len(), entry) ? CannotCopy
+					added = append_copied(dir, entry, source.bytes, entry.data_offset, [])
+					return Ok((added.out, { source, compression, at: $cursor, dir: added.dir }))
+				}
+				Replace(content) => {
+					check_path_length(entry.path) ? CannotWrite
+					added = append_content(dir, content_pending({ path: entry.path, content }), compression, [])
+					return Ok((added.out, { source, compression, at: $cursor, dir: added.dir }))
+				}
+			}
+		}
+		if $cursor == limit {
+			tail = finish_cursor_tail(dir)
+			Ok((tail, { source, compression, at: limit + 1, dir: { offset: 0, central: [], count: 0 } }))
+		} else {
+			Err(NoMore)
+		}
+	}
+
+	## The next chunk as emitted by `next(|_, _| Keep)`.
+	next_keep : DirectoryCursor -> Try((List(U8), DirectoryCursor), [NoMore, CannotCopy(Zip.ExtractError), CannotWrite(Zip.CreateError)])
+	next_keep = |cursor| match cursor.source.storage {
+		Records(_) => cursor.next(|_, _| Keep)
+		Offsets(offsets) => {
+			{ source, compression, at, dir } = cursor
+			limit = offsets.len()
+			if at == limit {
+				tail = finish_cursor_tail(dir)
+				return Ok((tail, { source, compression, at: limit + 1, dir: { offset: 0, central: [], count: 0 } }))
+			}
+			if at > limit {
+				return Err(NoMore)
+			}
+
+			offset = offsets.get(at) ?? crash "ZIP cursor index is out of bounds"
+			bytes = source.bytes
+			# Copy the original UTF-8 bytes from the validated source.
+			{ entry, .. } = read_central_with(bytes, offset, |archive, start, length| Ok(archive.sublist({ start, len: length }))) ?? crash "roc-zip bug: invalid validated entry offset"
+			name = entry.path
+			if name.is_empty() {
+				return Err(CannotWrite(EmptyPath("")))
+			}
+			if entry.method == Stored and entry.compressed_size != entry.uncompressed_size {
+				path = Str.from_utf8(name) ?? crash "roc-zip bug: invalid validated filename"
+				return Err(CannotCopy(SizeMismatch({ path, declared: entry.uncompressed_size })))
+			}
+			added = append_copied_bytes(dir, entry, name, bytes, entry.data_offset, [])
+			Ok((added.out, { source, compression, at: at + 1, dir: added.dir }))
+		}
+	}
+}
+
+write_pending : Zip.Writer, Pending -> Try({ writer : Zip.Writer, bytes : List(U8) }, Zip.CreateError)
+write_pending = |{ compression, paths: existing_paths, dir, workspace }, entry| {
+	paths = check_path(existing_paths, entry.path)?
+	length = entry.content.len()
+	if compression == Balanced and length > 31 and length <= Deflate.short_input_limit {
+		added = append_short(dir, entry, workspace)
+		return Ok({ writer: { compression, paths, dir: added.dir, workspace: added.compressor }, bytes: added.out })
+	}
+	capacity = local_header_len + entry.path.count_utf8_bytes() + 20 + content_capacity(entry.content.len(), compression)
+	written = append_content(dir, entry, compression, List.with_capacity(capacity))
+	Ok({ writer: { compression, paths, dir: written.dir, workspace }, bytes: written.out })
+}
+
+# Short payload sizes always fit the local header's U32 size fields.
+append_short : WriteDirectory, Pending, Deflate.ShortCompressor -> { dir : WriteDirectory, out : List(U8), compressor : Deflate.ShortCompressor }
+append_short = |dir, entry, active| {
+	content = entry.content
+	len = content.len()
+	name = entry.path.to_utf8()
+	crc = Crc32.checksum(content)
+	meta = entry.meta
+	data_start = local_header_len + name.len()
+	reserved = List.with_capacity(data_start + Deflate.compress_bound(len))
+	with_header = append_local_header(reserved, { name, crc, method: compression_method_deflate, compressed_len: 0, uncompressed_len: len, meta })
+	compressed = Deflate.compress_short_into(active, content, with_header) ?? crash "ZIP checked short input size"
+	deflated_len = compressed.output.len() - data_start
+	if deflated_len < len {
+		header = { name, crc, method: compression_method_deflate, compressed_len: deflated_len, uncompressed_len: len, meta }
+		patched = set_u32_le(compressed.output, 18, deflated_len.to_u32_wrap())
+		{ dir: add_central_record(dir, header, patched.len()), out: patched, compressor: compressed.compressor }
+	} else {
+		header = { name, crc, method: compression_method_store, compressed_len: len, uncompressed_len: len, meta }
+		stored = compressed.output.take_first(data_start).append_sublist(content, { start: 0, len })
+		with_method = set_u16_le(stored, 8, compression_method_store)
+		patched = set_u32_le(with_method, 18, len.to_u32_wrap())
+		{ dir: add_central_record(dir, header, patched.len()), out: patched, compressor: compressed.compressor }
+	}
+}
+
 create_pending : List(Pending), Zip.Compression -> Try(List(U8), Zip.CreateError)
 create_pending = |pending, compression| {
 	validate_entries(pending)?
@@ -745,15 +1111,21 @@ validate_entries = |pending| {
 }
 
 check_path : Set(Str), Str -> Try(Set(Str), Zip.CreateError)
-check_path = |paths, path|
+check_path = |paths, path| {
+	check_path_length(path)?
+	previous_count = paths.len()
+	updated = paths.insert(path)
+	if (updated.len() == previous_count) Err(DuplicatePath(path)) else Ok(updated)
+}
+
+check_path_length : Str -> Try({}, Zip.CreateError)
+check_path_length = |path|
 	if path.is_empty() {
 		Err(EmptyPath(path))
 	} else if path.count_utf8_bytes() > 65535 {
 		Err(PathTooLong(path))
-	} else if paths.contains(path) {
-		Err(DuplicatePath(path))
 	} else {
-		Ok(paths.insert(path))
+		Ok({})
 	}
 
 # Every central record, with the largest ZIP64 extra field each could need.
@@ -793,7 +1165,7 @@ reserve_geometric = |list, spare|
 		list.reserve(spare.max(list.len()))
 	}
 
-append_content : Directory, Pending, Zip.Compression, List(U8) -> { dir : Directory, out : List(U8) }
+append_content : WriteDirectory, Pending, Zip.Compression, List(U8) -> { dir : WriteDirectory, out : List(U8) }
 append_content = |dir, entry, compression, out| {
 	content = entry.content
 	meta = entry.meta
@@ -859,10 +1231,13 @@ append_content = |dir, entry, compression, out| {
 	}
 }
 
-append_copied : Directory, Zip.Compressed, List(U8) -> { dir : Directory, out : List(U8) }
-append_copied = |dir, copy, out| {
-	entry = copy.entry
-	name = entry.path.to_utf8()
+# Append a range whose compressed size and bounds have already been checked.
+append_copied : WriteDirectory, Zip.Entry, List(U8), U64, List(U8) -> { dir : WriteDirectory, out : List(U8) }
+append_copied = |dir, entry, source_bytes, data_start, out|
+	append_copied_bytes(dir, entry, entry.path.to_utf8(), source_bytes, data_start, out)
+
+append_copied_bytes : WriteDirectory, CentralEntry(path), List(U8), List(U8), U64, List(U8) -> { dir : WriteDirectory, out : List(U8) }
+append_copied_bytes = |dir, entry, name, source_bytes, data_start, out| {
 	header = {
 		name,
 		crc: entry.crc,
@@ -871,10 +1246,10 @@ append_copied = |dir, copy, out| {
 		uncompressed_len: entry.uncompressed_size,
 		meta: content_meta,
 	}
-	data_len = copy.bytes.len()
+	data_len = entry.compressed_size
 	record_len = local_header_len + name.len() + local_extra_len(header.uncompressed_len, header.compressed_len) + data_len
 	start = out.len()
-	written = append_local_header(reserve_geometric(out, record_len), header).append_sublist(copy.bytes, { start: 0, len: data_len })
+	written = append_local_header(reserve_geometric(out, record_len), header).append_sublist(source_bytes, { start: data_start, len: data_len })
 	{ dir: add_central_record(dir, header, written.len() - start), out: written }
 }
 
@@ -961,15 +1336,18 @@ append_local_header = |out, header| {
 
 # Record an entry whose local record, `record_len` bytes, starts at the
 # directory's current offset.
-add_central_record : Directory, Header, U64 -> Directory
-add_central_record = |dir, header, record_len| {
+add_central_record : WriteDirectory, Header, U64 -> WriteDirectory
+add_central_record = |{ offset, count, central: existing_central }, header, record_len| {
 	u = header.uncompressed_len
 	c = header.compressed_len
-	offset = dir.offset
 	# A ZIP64 extra field holds only the values whose 32-bit fields
 	# overflowed, in order: uncompressed size, compressed size, local header
 	# offset.
-	overflowing = [u, c, offset].keep_if(|value| value >= 0xFFFFFFFF)
+	overflowing = if u < 0xFFFFFFFF and c < 0xFFFFFFFF and offset < 0xFFFFFFFF {
+		[]
+	} else {
+		[u, c, offset].keep_if(|value| value >= 0xFFFFFFFF)
+	}
 	extra_len = if overflowing.is_empty() {
 		0
 	} else {
@@ -980,7 +1358,7 @@ add_central_record = |dir, header, record_len| {
 	} else {
 		version_needed_zip64
 	}
-	with_fixed = reserve_geometric(dir.central, central_header_len + header.name.len() + extra_len)
+	with_fixed = reserve_geometric(existing_central, central_header_len + header.name.len() + extra_len)
 		|> put_u32(central_dir_header_sig)
 		|> put_u16(header.meta.host.shl_wrap(8).bitwise_or(version)) # Version made by
 		|> put_u16(version) # Version needed to extract
@@ -1006,10 +1384,10 @@ add_central_record = |dir, header, record_len| {
 			with_extra = with_fixed |> put_u16(zip64_extra_field_id) |> put_u16((8 * overflowing.len()).to_u16_wrap())
 			overflowing.fold(with_extra, |bytes, value| bytes |> put_u64(value))
 		}
-	{ offset: offset + record_len, central, count: dir.count + 1 }
+	{ offset: offset + record_len, central, count: count + 1 }
 }
 
-finish_into : Directory, List(U8) -> List(U8)
+finish_into : WriteDirectory, List(U8) -> List(U8)
 finish_into = |dir, out| {
 	central_dir_offset = dir.offset
 	central_dir_size = dir.central.len()
@@ -1031,6 +1409,32 @@ finish_into = |dir, out| {
 	}
 	room.append_sublist(dir.central, { start: 0, len: central_dir_size }) |> append_end_records(entry_count, central_dir_size, central_dir_offset)
 }
+
+# The cursor emits the directory as a separate chunk, so extend its byte list
+# directly. Retained cursor snapshots continue to share the original bytes.
+finish_cursor_tail : WriteDirectory -> List(U8)
+finish_cursor_tail = |{ offset, central, count }| {
+	size = central.len()
+	footer = end_records_size(count, size, offset)
+	room = if central.capacity() - size >= footer {
+		central
+	} else {
+		central.reserve(footer)
+	}
+	append_end_records(room, count, size, offset)
+}
+
+needs_zip64_end : U64, U64, U64 -> Bool
+needs_zip64_end = |entry_count, central_dir_size, central_dir_offset|
+	entry_count >= 0xFFFF or central_dir_size >= 0xFFFFFFFF or central_dir_offset >= 0xFFFFFFFF
+
+end_records_size : U64, U64, U64 -> U64
+end_records_size = |entry_count, central_dir_size, central_dir_offset|
+	if needs_zip64_end(entry_count, central_dir_size, central_dir_offset) {
+		zip64_end_len + end_of_central_dir_len
+	} else {
+		end_of_central_dir_len
+	}
 
 # The end of central directory record, preceded by the ZIP64 end of central
 # directory record and locator past any of the classic limits.
@@ -1073,20 +1477,13 @@ append_end_records = |out, entry_count, central_dir_size, central_dir_offset| {
 # --- Encoding ---
 
 put_u16 : List(U8), U16 -> List(U8)
-put_u16 = |bytes, n|
-	bytes.append(n.to_u8_wrap()).append(n.shr_zf_wrap(8).to_u8_wrap())
+put_u16 = |bytes, n| n.to_u64().append_le_bytes_to(bytes, 2) ?? crash "ZIP U16 width is out of bounds"
 
 put_u32 : List(U8), U32 -> List(U8)
-put_u32 = |bytes, n|
-	bytes
-		.append(n.to_u8_wrap())
-		.append(n.shr_zf_wrap(8).to_u8_wrap())
-		.append(n.shr_zf_wrap(16).to_u8_wrap())
-		.append(n.shr_zf_wrap(24).to_u8_wrap())
+put_u32 = |bytes, n| n.to_u64().append_le_bytes_to(bytes, 4) ?? crash "ZIP U32 width is out of bounds"
 
 put_u64 : List(U8), U64 -> List(U8)
-put_u64 = |bytes, n|
-	bytes |> put_u32(n.to_u32_wrap()) |> put_u32(n.shr_zf_wrap(32).to_u32_wrap())
+put_u64 = |bytes, n| n.append_le_bytes_to(bytes, 8) ?? crash "ZIP U64 width is out of bounds"
 
 # 32-bit header fields hold 0xFFFFFFFF (and the 16-bit entry count 0xFFFF)
 # when the real value doesn't fit; readers then look for the real value in a
@@ -1150,40 +1547,443 @@ expect set_u32_le([0, 0, 0, 0, 0, 0], 1, 0x12345678) == [0, 0x78, 0x56, 0x34, 0x
 
 # --- Reading ---
 
-# Every decode reads its first byte before computing any later offset, so an
-# offset an archive claims, however large, fails as out of bounds rather than
-# overflowing.
+# The scalar loads check their entire width before dereferencing an offset.
 decode_u16_le : List(U8), U64 -> Try(U16, [OutOfBounds])
-decode_u16_le = |bytes, offset| {
-	b0 = bytes.get(offset)?
-	b1 = bytes.get(offset + 1)?
-	Ok(b0.to_u16() + b1.to_u16().shl_wrap(8))
-}
+decode_u16_le = U16.from_le_bytes
 
 decode_u32_le : List(U8), U64 -> Try(U32, [OutOfBounds])
-decode_u32_le = |bytes, offset| {
-	b0 = bytes.get(offset)?
-	b1 = bytes.get(offset + 1)?
-	b2 = bytes.get(offset + 2)?
-	b3 = bytes.get(offset + 3)?
-	Ok(
-		b0.to_u32()
-			+ b1.to_u32().shl_wrap(8)
-			+ b2.to_u32().shl_wrap(16)
-			+ b3.to_u32().shl_wrap(24),
-	)
-}
+decode_u32_le = U32.from_le_bytes
 
 decode_u64_le : List(U8), U64 -> Try(U64, [OutOfBounds])
-decode_u64_le = |bytes, offset| {
-	lo = decode_u32_le(bytes, offset)?
-	hi = decode_u32_le(bytes, offset + 4)?
-	Ok(lo.to_u64() + hi.to_u64().shl_wrap(32))
-}
+decode_u64_le = U64.from_le_bytes
 
 expect decode_u16_le([0x34, 0x12], 0) == Ok(0x1234)
 expect decode_u32_le([0x78, 0x56, 0x34, 0x12], 0) == Ok(0x12345678)
 expect decode_u64_le([0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12], 0) == Ok(0x123456789ABCDEF0)
+
+IndexAdmissionError : [IndexCollision({ at : U64, path : Str }), IndexUnavailable]
+
+EntryObserver(issue) : [IgnoreEntries, ObserveEntries((U64, Zip.Method, U64, U64 -> Try({}, issue)))]
+
+EntryValidation(issue) : Try({}, { at : U64, issue : issue })
+
+no_entry_observer : EntryObserver({})
+no_entry_observer = IgnoreEntries
+
+caseless_key_text : Str -> Str
+caseless_key_text = |text| {
+	bytes = text.to_utf8()
+	if bytes.any(|b| b >= 'A' and b <= 'Z') {
+		Str.from_utf8_lossy(bytes.map(|b| if (b >= 'A' and b <= 'Z') b + 32 else b))
+	} else {
+		text
+	}
+}
+
+# Short keys keep all normalized bytes inline. During the ZIP scan we can
+# read their bytes directly from the already validated central filename.
+CaselessKey :: { value : [Packed(U64, U64, U64), PackedWide(U64, U64, U64, U64), Text(Str)] }.{
+	from_path : Str -> CaselessKey
+	from_path = |path| {
+		length = path.count_utf8_bytes()
+		if length >= 16 and length <= 31 {
+			CaselessKey.pack(path.to_utf8(), 0, length)
+		} else {
+			{ value: Text(caseless_key_text(path)) }
+		}
+	}
+
+	from_archive : Str, List(U8), U64 -> CaselessKey
+	from_archive = |path, bytes, name_start| {
+		length = path.count_utf8_bytes()
+		if length >= 16 and length <= 31 {
+			CaselessKey.pack(bytes, name_start, length)
+		} else {
+			{ value: Text(caseless_key_text(path)) }
+		}
+	}
+
+	pack : List(U8), U64, U64 -> CaselessKey
+	pack = |bytes, start, length| {
+		first = U8x16.load(bytes, start) ?? crash "roc-zip bug: short path prefix out of bounds"
+		last = U8x16.load(bytes, start + (length - 16)) ?? crash "roc-zip bug: short path suffix out of bounds"
+		prefix = lower_ascii_lanes(first).to_u128_bits()
+		prefix_low = prefix.to_u64_wrap()
+		prefix_high = prefix.shr_zf_wrap(64).to_u64_wrap()
+		tail = lower_ascii_lanes(last).to_u128_bits()
+		# Through width 31 the first 16 bytes and the suffix share at
+		# least one byte. Store the length in the overlap.
+		if length <= 23 {
+			suffix = tail.shr_zf_wrap(64).to_u64_wrap()
+			{ value: Packed(prefix_low, prefix_high, suffix.bitwise_and(0xFFFF_FFFF_FFFF_FF00).bitwise_or(length)) }
+		} else {
+			suffix = tail.shr_zf_wrap(8).shl_wrap(8).bitwise_or(length.to_u128())
+			{ value: PackedWide(prefix_low, prefix_high, suffix.to_u64_wrap(), suffix.shr_zf_wrap(64).to_u64_wrap()) }
+		}
+	}
+
+	is_eq : CaselessKey, CaselessKey -> Bool
+	is_eq = |left, right| left.value == right.value
+
+	to_hash : CaselessKey, Hasher -> Hasher
+	to_hash = |key, hasher|
+		match key.value {
+			Packed(prefix_low, prefix_high, suffix) => hasher.write_u128(join_words(prefix_low, prefix_high)).write_u64(suffix)
+			PackedWide(prefix_low, prefix_high, suffix_low, suffix_high) =>
+				hasher.write_u128(join_words(prefix_low, prefix_high)).write_u128(join_words(suffix_low, suffix_high))
+			Text(name) => name.to_hash(hasher)
+		}
+}
+
+# Keep dictionary entries 64-bit aligned, while feeding the hasher the
+# same 128-bit words as the packed representation.
+join_words : U64, U64 -> U128
+join_words = |low, high| low.to_u128().bitwise_or(high.to_u128().shl_wrap(64))
+
+lower_ascii_lanes : U8x16 -> U8x16
+lower_ascii_lanes = |block| {
+	delta = block.minus_wrap(U8x16.splat('A'))
+	uppercase = U8x16.splat(26).gt_lanes(delta)
+	block.bitwise_or(uppercase.bitwise_and(U8x16.splat(32)))
+}
+
+CaselessIndex : [Keyed(Dict(CaselessKey, U64)), Ordinals(OrdinalIndex)]
+
+OrdinalIndex : List(U64)
+
+OrdinalProbe : [Found(U64), EmptyAt(U64), Exhausted]
+
+ordinal_max_entries : U64
+ordinal_max_entries = 131_072
+
+# Keep ordinals below the low-word sentinel and use a power-of-two table.
+# The real archive count is bounded by the source length by the ZIP scanner.
+new_ordinal_index : U64 -> Try(OrdinalIndex, [IndexUnavailable])
+new_ordinal_index = |count| {
+	if count == 0 or count > ordinal_max_entries {
+		return Err(IndexUnavailable)
+	}
+	# Keep the table at most half full so the bounded linear probe has
+	# room even at the top of each power-of-two capacity class.
+	desired = count * 2
+	slot_count = U64.shl_wrap(1, 64 - (desired - 1).count_leading_zero_bits())
+	Ok(List.repeat(0.U64, slot_count))
+}
+
+# Mix all packed bytes and the encoded length. Slot lookup still verifies
+# the complete path and the probe limit leaves poor distributions bounded.
+mix_ordinal_hash : U64 -> U64
+mix_ordinal_hash = |value| {
+	first = value.bitwise_xor(value.shr_zf_wrap(30)).times_wrap(0xBF58_476D_1CE4_E5B9)
+	second = first.bitwise_xor(first.shr_zf_wrap(27)).times_wrap(0x94D0_49BB_1331_11EB)
+	second.bitwise_xor(second.shr_zf_wrap(31))
+}
+
+ordinal_hash : CaselessKey -> U64
+ordinal_hash = |key|
+	match key.value {
+		Packed(a, b, c) => mix_ordinal_hash(a.bitwise_xor(b.times_wrap(0x9E37_79B9_7F4A_7C15)).bitwise_xor(c.times_wrap(0xC2B2_AE3D_27D4_EB4F)))
+		PackedWide(a, b, c, d) => mix_ordinal_hash(a.bitwise_xor(b.times_wrap(0x9E37_79B9_7F4A_7C15)).bitwise_xor(c.times_wrap(0xC2B2_AE3D_27D4_EB4F)).bitwise_xor(d.times_wrap(0x1656_67B1_9E37_79F9)))
+		Text(name) => ordinal_text_hash(name.to_utf8(), 0, name.count_utf8_bytes())
+	}
+
+# The ordinal index reads the already validated name range directly.
+# The keyed reader still keeps its normalized string for equality/hashing.
+ordinal_hash_at : List(U8), U64, U64 -> U64
+ordinal_hash_at = |bytes, start, length|
+	if length >= 16 and length <= 31 {
+		ordinal_hash(CaselessKey.pack(bytes, start, length))
+	} else {
+		ordinal_text_hash(bytes, start, length)
+	}
+
+# Fold the raw name while reading it. Accumulate the two little-endian
+# words in each block independently so their updates can run in parallel.
+ordinal_text_hash : List(U8), U64, U64 -> U64
+ordinal_text_hash = |bytes, start, length| {
+	end = start + length
+	var $even = length.bitwise_xor(0xD6E8_FEB8_6659_FD93)
+	var $odd = 0xA076_1D64_78BD_642F.U64
+	var $at = start
+	while end - $at >= 16 {
+		block = U8x16.load(bytes, $at) ?? crash "roc-zip bug: path hash block out of bounds"
+		folded = lower_ascii_lanes(block).to_u128_bits()
+		$even = $even.bitwise_xor(folded.to_u64_wrap()).times_wrap(0x9E37_79B9_7F4A_7C15)
+		$odd = $odd.bitwise_xor(folded.shr_zf_wrap(64).to_u64_wrap()).times_wrap(0x1656_67B1_9E37_79F9)
+		$at = $at + 16
+	}
+	if end - $at >= 8 {
+		word = U64.from_le_bytes(bytes, $at) ?? crash "roc-zip bug: path hash word out of bounds"
+		$even = $even.bitwise_xor(fold_ascii_word(word)).times_wrap(0x9E37_79B9_7F4A_7C15)
+		$at = $at + 8
+	}
+	tail_length = end - $at
+	if tail_length == 0 {
+		return finish_ordinal_text_hash($even, $odd, 0)
+	}
+	if length >= 8 {
+		# Read the final word within the filename and discard its bytes
+		# already hashed above. The remaining bytes occupy the low bits.
+		word = U64.from_le_bytes(bytes, end - 8) ?? crash "roc-zip bug: path hash tail out of bounds"
+		tail = fold_ascii_word(word).shr_zf_wrap(((8 - tail_length) * 8).to_u8_wrap())
+		return finish_ordinal_text_hash($even, $odd, tail)
+	}
+	var $tail = 0.U64
+	var $shift = 0.U8
+	while $at < end {
+		byte = bytes.get($at) ?? crash "roc-zip bug: path hash byte out of bounds"
+		folded = if (byte >= 'A' and byte <= 'Z') byte + 32 else byte
+		$tail = $tail.bitwise_or(folded.to_u64().shl_wrap($shift))
+		$shift = $shift + 8
+		$at = $at + 1
+	}
+	finish_ordinal_text_hash($even, $odd, $tail)
+}
+
+finish_ordinal_text_hash : U64, U64, U64 -> U64
+finish_ordinal_text_hash = |even, odd, tail| {
+	shifted = odd.shl_wrap(1).bitwise_or(odd.shr_zf_wrap(63))
+	mix_ordinal_hash(even.bitwise_xor(shifted).bitwise_xor(tail.times_wrap(0xC2B2_AE3D_27D4_EB4F)))
+}
+
+fold_ascii_word : U64 -> U64
+fold_ascii_word = |word|
+	lower_ascii_lanes(U8x16.from_u128_bits(word.to_u128())).to_u128_bits().to_u64_wrap()
+
+ordinal_probe : List(U64), List(Zip.Entry), Str, U64 -> OrdinalProbe
+ordinal_probe = |slots, entries, path, hash|
+	ordinal_probe_matching(slots, hash, {}, entries, path, |_, records, at, name| record_name_matches(records, at, name))
+
+record_name_matches : List(Zip.Entry), U64, Str -> Bool
+record_name_matches = |entries, at, path| {
+	original = entries.get(at) ?? crash "roc-zip bug: ordinal points to an absent entry"
+	path.caseless_ascii_equals(original.path)
+}
+
+# Offsets are retained only after the full record has been validated.
+# For a hash hit, compare the prior entry's name without re-reading its
+# local header or constructing the rest of an Entry.
+offset_name_matches : List(U8), List(U64), U64, Str -> Bool
+offset_name_matches = |bytes, offsets, at, path| {
+	offset = offsets.get(at) ?? crash "roc-zip bug: ordinal points to an absent offset"
+	length = decode_u16_le(bytes, offset + 28) ?? crash "roc-zip bug: invalid validated filename length"
+	if length.to_u64() != path.count_utf8_bytes() {
+		return Bool.False
+	}
+	name = Str.from_utf8(bytes.sublist({ start: offset + central_header_len, len: length.to_u64() })) ?? crash "roc-zip bug: invalid validated filename"
+	path.caseless_ascii_equals(name)
+}
+
+entry_from_offset : List(U8), U64 -> Zip.Entry
+entry_from_offset = |bytes, offset| {
+	record = read_central_record(bytes, offset) ?? crash "roc-zip bug: invalid validated entry offset"
+	record.entry
+}
+
+# Thread the name and its source separately so an admission need not own
+# them in a freshly captured function before it reaches a fingerprint hit.
+ordinal_probe_matching : List(U64), U64, source, records, name, (source, records, U64, name -> Bool) -> OrdinalProbe
+ordinal_probe_matching = |slots, hash, source, records, name, matches| {
+	mask = slots.len() - 1
+	fingerprint = hash.shr_zf_wrap(32)
+	var $at = hash.bitwise_and(mask)
+	var $remaining = 64
+	while $remaining > 0 {
+		word = slots.get($at) ?? crash "roc-zip bug: ordinal slot out of bounds"
+		if word == 0 {
+			return EmptyAt($at)
+		}
+		if word.shr_zf_wrap(32) == fingerprint {
+			original_at = word.bitwise_and(0xFFFF_FFFF) - 1
+			if matches(source, records, original_at, name) {
+				return Found(original_at)
+			}
+		}
+		$at = ($at + 1).bitwise_and(mask)
+		$remaining = $remaining - 1
+	}
+	Exhausted
+}
+
+admit_ordinal : OrdinalIndex, List(Zip.Entry), Str, U64, U64 -> Try(OrdinalIndex, IndexAdmissionError)
+admit_ordinal = |slots, records, path, position, hash|
+	admit_ordinal_matching(slots, position, hash, {}, records, path, |_, name| name, |_, entries, at, name| record_name_matches(entries, at, name))
+
+admit_ordinal_matching : OrdinalIndex, U64, U64, source, records, name, (source, name -> Str), (source, records, U64, name -> Bool) -> Try(OrdinalIndex, IndexAdmissionError)
+admit_ordinal_matching = |slots, position, hash, source, records, name, collision_path, matches| {
+	# The ordinal scan only admits counts up to ordinal_max_entries, so
+	# position + 1 fits in the low word and never equals the empty sentinel.
+	home = hash.bitwise_and(slots.len() - 1)
+	first = slots.get(home) ?? crash "roc-zip bug: ordinal home slot out of bounds"
+	at = if first == 0 {
+		home
+	} else {
+		match ordinal_probe_matching(slots, hash, source, records, name, matches) {
+			Found(_) => return Err(IndexCollision({ at: position, path: collision_path(source, name) }))
+			Exhausted => return Err(IndexUnavailable)
+			EmptyAt(slot) => slot
+		}
+	}
+	word = hash.bitwise_and(0xFFFF_FFFF_0000_0000).bitwise_or(position + 1)
+	updated = slots.set(at, word) ?? crash "roc-zip bug: ordinal slot out of bounds"
+	Ok(updated)
+}
+
+caseless_position : CaselessIndex, List(Zip.Entry), Str -> Try(U64, [KeyNotFound])
+caseless_position = |index, entries, path|
+	match index {
+		Keyed(keys) => keys.get(CaselessKey.from_path(path))
+		Ordinals(slots) => {
+			hash = ordinal_hash_at(path.to_utf8(), 0, path.count_utf8_bytes())
+			match ordinal_probe(slots, entries, path, hash) {
+				Found(at) => Ok(at)
+				_ => Err(KeyNotFound)
+			}
+		}
+	}
+
+CaselessRecords(issue) : { records : List(Zip.Entry), index : CaselessIndex, validation : EntryValidation(issue) }
+
+CaselessReadError : [CannotRead(Zip.ExtractError), IndexCollision({ at : U64, path : Str }), IndexUnavailable]
+
+read_caseless_records : List(U8), EntryObserver(issue) -> Try(CaselessRecords(issue), CaselessReadError)
+read_caseless_records = |bytes, observer| {
+	location = find_central_directory(bytes) ? CannotRead
+	if location.count > 0 and location.count <= ordinal_max_entries {
+		match scan_records(
+			bytes,
+			location,
+			observer,
+			new_ordinal_index,
+			read_filename,
+			|entry, _| entry,
+			|index, records, path, position, name_start| {
+				hash = ordinal_hash_at(bytes, name_start, path.count_utf8_bytes())
+				admit_ordinal(index, records, path, position, hash)
+			},
+		) {
+			Ok({ records, index, validation }) => return Ok({ records, index: Ordinals(index), validation })
+			Err(CannotRead(error)) => return Err(CannotRead(error))
+			Err(IndexCollision(collision)) => return Err(IndexCollision(collision))
+			Err(IndexUnavailable) => {}
+		}
+	}
+	read_caseless_keyed_records(bytes, location, observer)
+}
+
+read_caseless_keyed_records : List(U8), CentralLocation, EntryObserver(issue) -> Try(CaselessRecords(issue), CaselessReadError)
+read_caseless_keyed_records = |bytes, location, observer| {
+	{ records, index, validation } = scan_records(
+		bytes,
+		location,
+		observer,
+		|capacity| Ok(Dict.with_capacity(capacity)),
+		read_filename,
+		|entry, _| entry,
+		|keys, _, path, position, name_start| {
+			inserted = keys.insert(CaselessKey.from_archive(path, bytes, name_start), position)
+			if (inserted.len() == position) Err(IndexCollision({ at: position, path })) else Ok(inserted)
+		},
+	)?
+	Ok({ records, index: Keyed(index), validation })
+}
+
+# Read the records in central-directory order. The private index receives
+# records through the current one, but only earlier records have slots.
+scan_records : List(U8), CentralLocation, EntryObserver(issue), (U64 -> Try(index, [IndexUnavailable])), (List(U8), U64, U64 -> Try(path, Zip.ExtractError)), (CentralEntry(path), U64 -> record), (index, List(record), path, U64, U64 -> Try(index, IndexAdmissionError)) -> Try({ records : List(record), index : index, validation : EntryValidation(issue) }, CaselessReadError)
+scan_records = |bytes, location, observer, new_index, decode_name, retain, insert| {
+	# The count is the archive's claim. Each record takes at least 46
+	# bytes, so the bytes after the directory's start bound the real one.
+	room = bytes.len().minus_saturated(location.offset) // central_header_len
+	capacity = location.count.min(room)
+	index = new_index(capacity)?
+	scan_records_from(bytes, location.offset, location.count, List.with_capacity(capacity), index, observer, decode_name, retain, insert)
+}
+
+scan_records_from : List(U8), U64, U64, List(record), index, EntryObserver(issue), (List(U8), U64, U64 -> Try(path, Zip.ExtractError)), (CentralEntry(path), U64 -> record), (index, List(record), path, U64, U64 -> Try(index, IndexAdmissionError)) -> Try({ records : List(record), index : index, validation : EntryValidation(issue) }, CaselessReadError)
+scan_records_from = |bytes, offset, remaining, records, index, observer, decode_name, retain, insert| {
+	var $records = records
+	var $index = index
+	var $offset = offset
+	var $remaining = remaining
+	while $remaining > 0 {
+		{ entry, next, name_length } = read_central_with(bytes, $offset, decode_name) ? CannotRead
+		position = $records.len()
+		path = entry.path
+		method = entry.method
+		compressed_size = entry.compressed_size
+		uncompressed_size = entry.uncompressed_size
+		$records = $records.append(retain(entry, $offset))
+		$index = insert($index, $records, path, position, $offset + central_header_len)?
+		match observer {
+			ObserveEntries(inspect) => {
+				match inspect(name_length, method, compressed_size, uncompressed_size) {
+					Err(issue) => {
+						# Finish ZIP validation before reporting the first observer issue.
+						completed = scan_records_rest(bytes, next, $remaining - 1, $records, $index, decode_name, retain, insert)?
+						return Ok({ records: completed.records, index: completed.index, validation: Err({ at: position, issue }) })
+					}
+					Ok({}) => {}
+				}
+			}
+			IgnoreEntries => {}
+		}
+		$offset = next
+		$remaining = $remaining - 1
+	}
+	Ok({ records: $records, index: $index, validation: Ok({}) })
+}
+
+scan_records_rest : List(U8), U64, U64, List(record), index, (List(U8), U64, U64 -> Try(path, Zip.ExtractError)), (CentralEntry(path), U64 -> record), (index, List(record), path, U64, U64 -> Try(index, IndexAdmissionError)) -> Try({ records : List(record), index : index }, CaselessReadError)
+scan_records_rest = |bytes, offset, remaining, records, index, decode_name, retain, insert| {
+	var $records = records
+	var $index = index
+	var $offset = offset
+	var $remaining = remaining
+	while $remaining > 0 {
+		{ entry, next, .. } = read_central_with(bytes, $offset, decode_name) ? CannotRead
+		position = $records.len()
+		path = entry.path
+		$records = $records.append(retain(entry, $offset))
+		$index = insert($index, $records, path, position, $offset + central_header_len)?
+		$offset = next
+		$remaining = $remaining - 1
+	}
+	Ok({ records: $records, index: $index })
+}
+
+# The first observer issue leaves later records and ZIP errors observable.
+expect {
+	bytes = Zip.create([{ path: "A", content: [1] }, { path: "BB", content: [2] }, { path: "C", content: [3] }], None)?
+	location = find_central_directory(bytes)?
+	first = read_central_record(bytes, location.offset)?
+	second = read_central_record(bytes, first.next)?
+	observe = |length, _, _, _| Err(length)
+	valid = Zip.read_ascii_caseless_directory(bytes, observe)?
+	truncated = set_u32_le(bytes, second.next + 20, 0x4000_0000)
+	duplicate = set_u8(bytes, second.next + central_header_len, 'A')
+	case_alias = set_u8(bytes, second.next + central_header_len, 'a')
+	valid.validation == Err({ at: 0, issue: 1 })
+		and valid.directory.position("c") == Ok(2)
+		and (
+			match Zip.read_ascii_caseless_directory(truncated, observe) {
+				Err(CannotRead(TruncatedArchive)) => Bool.True
+				_ => Bool.False
+			}
+		)
+		and (
+			match Zip.read_ascii_caseless_directory(duplicate, observe) {
+				Err(CannotRead(DuplicatePath("A"))) => Bool.True
+				_ => Bool.False
+			}
+		)
+		and (
+			match Zip.read_ascii_caseless_directory(case_alias, observe) {
+				Err(CaseClash({ at, .. })) => at == 2
+				_ => Bool.False
+			}
+		)
+}
 
 # Where the central directory starts and how many records it claims.
 #
@@ -1192,7 +1992,9 @@ expect decode_u64_le([0xF0, 0xDE, 0xBC, 0x9A, 0x78, 0x56, 0x34, 0x12], 0) == Ok(
 # the 20 bytes before the classic record belong to the last central record,
 # where a name or extra field can hold the locator's signature by chance or
 # on purpose. A sentinel with no locator is read as the value it is.
-find_central_directory : List(U8) -> Try({ offset : U64, count : U64 }, Zip.ExtractError)
+CentralLocation : { offset : U64, count : U64 }
+
+find_central_directory : List(U8) -> Try(CentralLocation, Zip.ExtractError)
 find_central_directory = |bytes|
 	match find_end_of_central_dir(bytes) {
 		Ok(eocd_offset) => {
@@ -1283,7 +2085,24 @@ has_zip64_locator = |bytes, eocd_offset|
 # streamed archives, whose local headers contain zeros (with the real values
 # in data descriptors after each entry's content).
 read_central_record : List(U8), U64 -> Try({ entry : Zip.Entry, next : U64 }, Zip.ExtractError)
-read_central_record = |bytes, offset| {
+read_central_record = |bytes, offset|
+	read_central_with(bytes, offset, read_filename).map_ok(|{ entry, next, .. }| { entry, next })
+
+CentralEntry(path) : {
+	path : path,
+	method : Zip.Method,
+	crc : U32,
+	compressed_size : U64,
+	uncompressed_size : U64,
+	data_offset : U64,
+	mode : Zip.UnixMode,
+	modified : Zip.DosTime,
+}
+
+# Both scan variants validate the same wire fields before constructing the
+# applicable in-memory record. Only the representation of the name differs.
+read_central_with : List(U8), U64, (List(U8), U64, U64 -> Try(path, Zip.ExtractError)) -> Try({ entry : CentralEntry(path), next : U64, name_length : U64 }, Zip.ExtractError)
+read_central_with = |bytes, offset, decode_name| {
 	# Central directory header layout:
 	# 0-3: signature
 	# 4-5: version made by, its high byte the host system
@@ -1303,32 +2122,41 @@ read_central_record = |bytes, offset| {
 	if sig != central_dir_header_sig {
 		return Err(InvalidSignature)
 	}
-	made_by = decode_u16_le(bytes, offset + 4) ? |_| TruncatedArchive
-	method = decode_u16_le(bytes, offset + 10) ? |_| TruncatedArchive
-	time = decode_u16_le(bytes, offset + 12) ? |_| TruncatedArchive
-	date = decode_u16_le(bytes, offset + 14) ? |_| TruncatedArchive
-	crc = decode_u32_le(bytes, offset + 16) ? |_| TruncatedArchive
-	compressed_size = decode_u32_le(bytes, offset + 20) ? |_| TruncatedArchive
-	uncompressed_size = decode_u32_le(bytes, offset + 24) ? |_| TruncatedArchive
-	filename_len = decode_u16_le(bytes, offset + 28) ? |_| TruncatedArchive
-	extra_len = decode_u16_le(bytes, offset + 30) ? |_| TruncatedArchive
-	comment_len = decode_u16_le(bytes, offset + 32) ? |_| TruncatedArchive
-	external = decode_u32_le(bytes, offset + 38) ? |_| TruncatedArchive
-	local_header_offset = decode_u32_le(bytes, offset + 42) ? |_| TruncatedArchive
+	# Read fixed fields in groups after the signature check. Each
+	# checked load stays within the original 46-byte fixed header.
+	versions_and_method = decode_u64_le(bytes, offset + 4) ? |_| TruncatedArchive
+	timestamp_and_crc = decode_u64_le(bytes, offset + 12) ? |_| TruncatedArchive
+	sizes = decode_u64_le(bytes, offset + 20) ? |_| TruncatedArchive
+	lengths = decode_u64_le(bytes, offset + 28) ? |_| TruncatedArchive
+	attributes_and_offset = decode_u64_le(bytes, offset + 38) ? |_| TruncatedArchive
+
+	made_by = versions_and_method.to_u16_wrap()
+	method = versions_and_method.shr_zf_wrap(48).to_u16_wrap()
+	time = timestamp_and_crc.to_u16_wrap()
+	date = timestamp_and_crc.shr_zf_wrap(16).to_u16_wrap()
+	crc = timestamp_and_crc.shr_zf_wrap(32).to_u32_wrap()
+	compressed_size = sizes.to_u32_wrap()
+	uncompressed_size = sizes.shr_zf_wrap(32).to_u32_wrap()
+	filename_len = lengths.to_u16_wrap()
+	extra_len = lengths.shr_zf_wrap(16).to_u16_wrap()
+	comment_len = lengths.shr_zf_wrap(32).to_u16_wrap()
+	external = attributes_and_offset.to_u32_wrap()
+	local_header_offset = attributes_and_offset.shr_zf_wrap(32).to_u32_wrap()
 
 	name_start = offset + central_header_len
-	filename_bytes = bytes.sublist({ start: name_start, len: filename_len.to_u64() })
-	if filename_bytes.len() != filename_len.to_u64() {
-		return Err(TruncatedArchive)
+	name_length = filename_len.to_u64()
+	path = decode_name(bytes, name_start, name_length)?
+	extra_start = name_start + name_length
+	resolved = if uncompressed_size == 0xFFFF_FFFF or compressed_size == 0xFFFF_FFFF or local_header_offset == 0xFFFF_FFFF {
+		read_zip64_values(bytes, extra_start, extra_len.to_u64(), { uncompressed_size, compressed_size, local_header_offset })?
+	} else {
+		{ uncompressed_size: uncompressed_size.to_u64(), compressed_size: compressed_size.to_u64(), local_header_offset: local_header_offset.to_u64() }
 	}
-	path = Str.from_utf8(filename_bytes) ? |_| InvalidFilename
-	resolved = resolve_zip64_values(
-		bytes,
-		name_start + filename_len.to_u64(),
-		extra_len.to_u64(),
-		{ uncompressed_size, compressed_size, local_header_offset },
-	)?
-	data_offset = local_data_offset(bytes, resolved.local_header_offset)?
+	data_offset = match local_data_offset(bytes, resolved.local_header_offset) {
+		Ok(data) => data
+		Err(InvalidSignature) => return Err(InvalidSignature)
+		Err(TruncatedArchive) => return Err(TruncatedArchive)
+	}
 	if data_offset.plus_saturated(resolved.compressed_size) > bytes.len() {
 		return Err(TruncatedArchive)
 	}
@@ -1343,8 +2171,142 @@ read_central_record = |bytes, offset| {
 			mode: unix_mode(made_by, external),
 			modified: { date, time },
 		},
-		next: name_start + filename_len.to_u64() + extra_len.to_u64() + comment_len.to_u64(),
+		next: extra_start + extra_len.to_u64() + comment_len.to_u64(),
+		name_length,
 	})
+}
+
+read_filename : List(U8), U64, U64 -> Try(Str, Zip.ExtractError)
+read_filename = |bytes, start, length| {
+	filename = bytes.sublist({ start, len: length })
+	if filename.len() != length {
+		return Err(TruncatedArchive)
+	}
+	Str.from_utf8(filename).map_err(|_| InvalidFilename)
+}
+
+read_filename_length : List(U8), U64, U64 -> Try(U64, Zip.ExtractError)
+read_filename_length = |bytes, start, length| {
+	if length > bytes.len().minus_saturated(start) {
+		return Err(TruncatedArchive)
+	}
+	if ascii_filename(bytes, start, length) {
+		Ok(length)
+	} else {
+		read_filename(bytes, start, length).map_ok(|_| length)
+	}
+}
+
+# Complete names made of ASCII bytes are valid UTF-8. Validate everything
+# else with the original decoder. The range has passed the length check.
+ascii_filename : List(U8), U64, U64 -> Bool
+ascii_filename = |bytes, start, length| {
+	end = start + length
+	var $at = start
+	if length >= 16 {
+		last = end - 16
+		while $at < last {
+			block = U8x16.load(bytes, $at) ?? crash "roc-zip bug: filename block out of bounds"
+			if block.to_u128_bits().bitwise_and(0x8080_8080_8080_8080_8080_8080_8080_8080) != 0 {
+				return Bool.False
+			}
+			$at = $at + 16
+		}
+		tail = U8x16.load(bytes, last) ?? crash "roc-zip bug: filename tail out of bounds"
+		return tail.to_u128_bits().bitwise_and(0x8080_8080_8080_8080_8080_8080_8080_8080) == 0
+	}
+	while $at < end {
+		byte = bytes.get($at) ?? crash "roc-zip bug: filename byte out of bounds"
+		if byte >= 0x80 {
+			return Bool.False
+		}
+		$at = $at + 1
+	}
+	Bool.True
+}
+
+offset_raw_name_matches : List(U8), List(U64), U64, U64, U64 -> Bool
+offset_raw_name_matches = |bytes, offsets, at, start, length| {
+	offset = offsets.get(at) ?? crash "roc-zip bug: ordinal points to an absent offset"
+	previous_length = decode_u16_le(bytes, offset + 28) ?? crash "roc-zip bug: invalid validated filename length"
+	if previous_length.to_u64() != length {
+		return Bool.False
+	}
+	previous = offset + central_header_len
+	var $index = 0.U64
+	while length - $index >= 16 {
+		left = U8x16.load(bytes, previous + $index) ?? crash "roc-zip bug: previous filename block out of bounds"
+		right = U8x16.load(bytes, start + $index) ?? crash "roc-zip bug: filename block out of bounds"
+		if lower_ascii_lanes(left).to_u128_bits() != lower_ascii_lanes(right).to_u128_bits() {
+			return Bool.False
+		}
+		$index = $index + 16
+	}
+	while $index < length {
+		left = bytes.get(previous + $index) ?? crash "roc-zip bug: previous filename byte out of bounds"
+		right = bytes.get(start + $index) ?? crash "roc-zip bug: filename byte out of bounds"
+		if lower_ascii_byte(left) != lower_ascii_byte(right) {
+			return Bool.False
+		}
+		$index = $index + 1
+	}
+	Bool.True
+}
+
+lower_ascii_byte : U8 -> U8
+lower_ascii_byte = |byte| if (byte >= 'A' and byte <= 'Z') byte + 32 else byte
+
+# A complete bad signature is reported even if the rest of its header is absent.
+expect {
+	central = [0x50, 0x4B, 0x01, 0x02].concat(List.repeat(0.U8, 42))
+	local = [0x50, 0x4B, 0x03, 0x04].concat(List.repeat(0.U8, 26))
+	var $length = 0.U64
+	var $valid = Bool.True
+	while $length < central.len() {
+		$valid = $valid and read_central_record(central.take_first($length), 0).map_ok(|_| {}) == Err(TruncatedArchive)
+		if $length < local.len() {
+			$valid = $valid and local_data_offset(local.take_first($length), 0) == Err(TruncatedArchive)
+		}
+		$length = $length + 1
+	}
+	$valid
+		and read_central_record([0, 0, 0, 0], 0).map_ok(|_| {}) == Err(InvalidSignature)
+		and local_data_offset([0, 0, 0, 0], 0) == Err(InvalidSignature)
+		and local_data_offset(local, 0xFFFF_FFFF_FFFF_FFFF) == Err(TruncatedArchive)
+		and local_data_offset(local, 0xFFFF_FFFF_FFFF_FFFC) == Err(TruncatedArchive)
+}
+
+# Read distinct values from grouped metadata, including a nonzero local
+# offset, and still use the filename length from that local header.
+expect {
+	archive = Zip.create([{ path: "prefix", content: [0] }, { path: "entry", content: [1, 2] }], None)?
+	entries = Zip.entries(archive)?
+	original = entries.get(1)?
+	central = find_central_directory(archive)?
+	first = read_central_record(archive, central.offset)?
+	at = first.next
+
+	with_host = set_u16_le(archive, at + 4, 0x0314)
+	with_method = set_u16_le(with_host, at + 10, 0x005D)
+	with_time = set_u16_le(with_method, at + 12, 0x1234)
+	with_date = set_u16_le(with_time, at + 14, 0x6B4D)
+	with_crc = set_u32_le(with_date, at + 16, 0x89AB_CDEF)
+	with_size = set_u32_le(with_crc, at + 24, 0x0012_3456)
+	with_name = set_u16_le(with_size, at + 28, 2)
+	with_extra = set_u16_le(with_name, at + 30, 1)
+	with_comment = set_u16_le(with_extra, at + 32, 2)
+	with_mode = set_u32_le(with_comment, at + 38, 0x81A4_0021)
+
+	record = read_central_record(with_mode, at)?
+	record.entry == {
+		..original,
+		path: "en",
+		method: Other(0x005D),
+		modified: { time: 0x1234, date: 0x6B4D },
+		crc: 0x89AB_CDEF,
+		uncompressed_size: 0x0012_3456,
+		mode: Unix(0x81A4),
+	} and record.next == at + 46 + 5
 }
 
 # The Unix mode a record made on Unix or OS X keeps in the high 16 bits of its
@@ -1388,11 +2350,8 @@ civil_from_days = |days| {
 # 32-bit central directory fields holding 0xFFFFFFFF store their real values
 # in a ZIP64 extra field, in order: uncompressed size, compressed size, local
 # header offset — each present only if its 32-bit field overflowed.
-resolve_zip64_values : List(U8), U64, U64, { uncompressed_size : U32, compressed_size : U32, local_header_offset : U32 } -> Try({ uncompressed_size : U64, compressed_size : U64, local_header_offset : U64 }, Zip.ExtractError)
-resolve_zip64_values = |bytes, extra_start, extra_len, fields| {
-	if fields.uncompressed_size != 0xFFFFFFFF and fields.compressed_size != 0xFFFFFFFF and fields.local_header_offset != 0xFFFFFFFF {
-		return Ok({ uncompressed_size: fields.uncompressed_size.to_u64(), compressed_size: fields.compressed_size.to_u64(), local_header_offset: fields.local_header_offset.to_u64() })
-	}
+read_zip64_values : List(U8), U64, U64, { uncompressed_size : U32, compressed_size : U32, local_header_offset : U32 } -> Try({ uncompressed_size : U64, compressed_size : U64, local_header_offset : U64 }, Zip.ExtractError)
+read_zip64_values = |bytes, extra_start, extra_len, fields| {
 	data_start = find_zip64_extra_field(bytes, extra_start, extra_start + extra_len) ? |_| TruncatedArchive
 	uncompressed = zip64_value(bytes, data_start, fields.uncompressed_size)?
 	compressed = zip64_value(bytes, uncompressed.next, fields.compressed_size)?
@@ -1430,25 +2389,38 @@ find_zip64_extra_field = |bytes, start, end| {
 # Where an entry's data starts, from the fixed part of its local header. The
 # filename and extra field lengths must come from the local header (they can
 # differ from the central directory copy).
-local_data_offset : List(U8), U64 -> Try(U64, Zip.ExtractError)
+local_data_offset : List(U8), U64 -> Try(U64, [InvalidSignature, TruncatedArchive])
 local_data_offset = |bytes, local_offset| {
 	sig = decode_u32_le(bytes, local_offset) ? |_| TruncatedArchive
 	if sig != local_file_header_sig {
 		return Err(InvalidSignature)
 	}
-	filename_len = decode_u16_le(bytes, local_offset + 26) ? |_| TruncatedArchive
-	extra_len = decode_u16_le(bytes, local_offset + 28) ? |_| TruncatedArchive
-	Ok(local_offset + local_header_len + filename_len.to_u64() + extra_len.to_u64())
+	lengths = decode_u32_le(bytes, local_offset + 26) ? |_| TruncatedArchive
+	filename_len = lengths.to_u16_wrap().to_u64()
+	extra_len = lengths.shr_zf_wrap(16).to_u64()
+	Ok(local_offset + local_header_len + filename_len + extra_len)
+}
+
+check_data_range : U64, Zip.Entry -> Try({}, Zip.ExtractError)
+check_data_range = |byte_count, entry|
+	if (entry.data_offset.plus_saturated(entry.compressed_size) > byte_count) Err(TruncatedArchive) else Ok({})
+
+check_copy_source : U64, Zip.Entry -> Try({}, Zip.ExtractError)
+check_copy_source = |byte_count, entry| {
+	check_data_range(byte_count, entry)?
+	if entry.method == Stored and entry.compressed_size != entry.uncompressed_size {
+		Err(SizeMismatch({ path: entry.path, declared: entry.uncompressed_size }))
+	} else {
+		Ok({})
+	}
 }
 
 # An entry's data as the archive stores it, a slice of the archive.
 stored_bytes : List(U8), Zip.Entry -> Try(List(U8), Zip.ExtractError)
-stored_bytes = |bytes, entry|
-	if entry.data_offset.plus_saturated(entry.compressed_size) > bytes.len() {
-		Err(TruncatedArchive)
-	} else {
-		Ok(bytes.sublist({ start: entry.data_offset, len: entry.compressed_size }))
-	}
+stored_bytes = |bytes, entry| {
+	check_data_range(bytes.len(), entry)?
+	Ok(bytes.sublist({ start: entry.data_offset, len: entry.compressed_size }))
+}
 
 # Inflate into a buffer reserved at the declared size, stopping there.
 inflate : List(U8), Str, U64 -> Try(List(U8), Zip.ExtractError)
@@ -1659,6 +2631,46 @@ expect {
 	offset_ok and next_ok and extra_ok
 }
 
+# The exact byte sentinel applies independently to each central field.
+expect {
+	sentinel = 0xFFFFFFFF.U64
+	below = sentinel - 1
+	base_header = { name: [0x78], crc: 0, method: compression_method_store, compressed_len: below, uncompressed_len: below, meta: content_meta }
+	cases = [
+		(base_header, below, []),
+		({ ..base_header, compressed_len: sentinel }, below, [sentinel]),
+		({ ..base_header, uncompressed_len: sentinel }, below, [sentinel]),
+		(base_header, sentinel, [sentinel]),
+		({ ..base_header, compressed_len: sentinel + 1, uncompressed_len: sentinel }, sentinel + 2, [sentinel, sentinel + 1, sentinel + 2]),
+	]
+	cases.all(
+		|(fields, offset, values)| {
+			dir = add_central_record({ offset, central: [], count: 0 }, fields, 36)
+			header = dir.central
+			extra_data = concat_all(values.map(encode_u64_le))
+			expected_extra = if values.is_empty() {
+				[]
+			} else {
+				[0x01, 0x00].concat(encode_u16_le(extra_data.len().to_u16_wrap())).concat(extra_data)
+			}
+			decode_u16_le(header, 6) == Ok(
+				if values.is_empty() {
+					version_needed
+				} else {
+					version_needed_zip64
+				},
+			)
+				and decode_u32_le(header, 20) == Ok(fields.compressed_len.min(sentinel).to_u32_wrap())
+				and decode_u32_le(header, 24) == Ok(fields.uncompressed_len.min(sentinel).to_u32_wrap())
+				and decode_u32_le(header, 42) == Ok(offset.min(sentinel).to_u32_wrap())
+				and decode_u16_le(header, 30) == Ok(expected_extra.len().to_u16_wrap())
+				and header.drop_first(47) == expected_extra
+				and dir.offset == offset + 36
+				and dir.count == 1
+		},
+	)
+}
+
 # Past any of the classic limits, the end of central directory is preceded by
 # a ZIP64 end of central directory record and locator
 expect {
@@ -1672,6 +2684,26 @@ expect {
 	classic_sig_ok = end.sublist({ start: 76, len: 4 }) == [0x50, 0x4B, 0x05, 0x06]
 	classic_count_ok = end.sublist({ start: 84, len: 4 }) == [0xFF, 0xFF, 0xFF, 0xFF] # Sentinels
 	len_ok and zip64_sig_ok and count_ok and locator_sig_ok and locator_offset_ok and classic_sig_ok and classic_count_ok
+}
+
+# Cursor tails match the copied tail across classic and ZIP64 boundaries,
+# both when the central list has spare capacity and when it needs to grow.
+expect {
+	bytes = List.repeat(0x23.U8, 70)
+	[70.U64, 100, 200].all(
+		|capacity| {
+			central = List.with_capacity(capacity).append_sublist(bytes, { start: 0, len: bytes.len() })
+			[0.U64, 1, 65534, 65535, 65536].all(
+				|count|
+					[0.U64, 0xFFFF_FFFE, 0xFFFF_FFFF].all(
+						|offset| {
+							dir = { offset, central, count }
+							finish_cursor_tail(dir) == finish_into(dir, []) and dir.central == bytes
+						},
+					),
+			)
+		},
+	)
 }
 
 # Extract an archive whose central directory uses ZIP64 sentinel sizes with
@@ -1698,6 +2730,19 @@ expect Zip.is_safe_path("") == Bool.False
 expect {
 	result = Zip.create([{ path: "", content: [] }], None)
 	result == Err(EmptyPath(""))
+}
+
+# Check the UTF-8 byte-count limit and the first invalid input in a batch.
+expect {
+	maximum = "é".repeat(32767).concat("a")
+	too_long = maximum.concat("a")
+	entry = { path: maximum, content: [] }
+	oversize = { path: too_long, content: [] }
+	added = Zip.add(Zip.writer({}), Content(entry)) ?? crash "the name fits the ZIP header"
+	Zip.add(added.writer, Content(oversize)).map_ok(|_| {}) == Err(PathTooLong(too_long))
+		and Zip.add(added.writer, Content(entry)).map_ok(|_| {}) == Err(DuplicatePath(maximum))
+		and Zip.create([entry, oversize, entry], None) == Err(PathTooLong(too_long))
+		and Zip.create([entry, entry, oversize], None) == Err(DuplicatePath(maximum))
 }
 
 # More than 65535 entries forces a ZIP64 end of central directory, which
@@ -1913,9 +2958,10 @@ expect {
 # Entry index tests
 
 # Every archive the tests read: the fixtures, the hand-built ones, and
-# Zip.create's own output at every compression.
-test_archives : List(List(U8))
-test_archives = {
+# Zip.create's own output at every compression. Build the generated
+# fixtures at test time so ordinary imports need no compile-time compression.
+test_archives : () -> List(List(U8))
+test_archives = || {
 	created = [None, Fastest, Balanced, Smallest].map(|compression| Zip.create(sample_entries, compression) ?? [])
 	[infozip_store_fixture, bsdtar_zip64_fixture, infozip_deflate_fixture, zip64_sentinel_archive, streamed_archive].concat(created)
 }
@@ -1943,7 +2989,7 @@ word_salad = |count|
 # `entries` agrees with `extract` on paths, order and sizes, and the data it
 # locates holds as many bytes as the entry says it stores.
 expect {
-	test_archives.all(
+	test_archives().all(
 		|archive|
 			match (Zip.entries(archive), Zip.extract(archive)) {
 				(Ok(index), Ok(extracted)) =>
@@ -2494,7 +3540,7 @@ copy_archive = |archive| {
 # Copied entries extract to the original content, and their data bytes in the
 # new archive are the source archive's, for every fixture and compression.
 expect {
-	test_archives.all(
+	test_archives().all(
 		|archive|
 			match (copy_archive(archive), Zip.entries(archive)) {
 				(Ok(copy), Ok(source_index)) =>
@@ -2644,3 +3690,537 @@ infozip_link_fixture = [80, 75, 3, 4, 10, 0, 0, 0, 0, 0, 0, 88, 120, 93, 0, 0, 0
 # A deflate-compressed archive created by Info-ZIP's `zip -9`.
 infozip_deflate_fixture : List(U8)
 infozip_deflate_fixture = [80, 75, 3, 4, 20, 0, 2, 0, 8, 0, 9, 9, 232, 92, 16, 76, 200, 228, 133, 0, 0, 0, 4, 1, 0, 0, 11, 0, 28, 0, 100, 121, 110, 116, 101, 115, 116, 46, 116, 120, 116, 85, 84, 9, 0, 3, 225, 134, 77, 106, 225, 134, 77, 106, 117, 120, 11, 0, 1, 4, 232, 3, 0, 0, 4, 100, 0, 0, 0, 141, 78, 203, 21, 130, 64, 12, 188, 91, 197, 20, 224, 163, 9, 91, 160, 129, 0, 1, 86, 96, 179, 38, 89, 22, 173, 94, 228, 61, 46, 94, 244, 54, 191, 55, 51, 245, 200, 120, 228, 208, 78, 104, 84, 74, 68, 47, 27, 238, 121, 73, 6, 89, 89, 225, 187, 61, 211, 235, 137, 78, 134, 10, 245, 255, 97, 208, 64, 33, 130, 98, 247, 141, 42, 220, 100, 73, 202, 102, 65, 34, 138, 232, 100, 104, 216, 28, 101, 228, 8, 231, 205, 161, 156, 152, 220, 16, 220, 120, 238, 175, 63, 56, 246, 246, 149, 52, 72, 54, 20, 122, 218, 49, 117, 10, 105, 166, 150, 109, 191, 166, 146, 135, 81, 178, 31, 47, 79, 247, 179, 86, 93, 222, 80, 75, 1, 2, 30, 3, 20, 0, 2, 0, 8, 0, 9, 9, 232, 92, 16, 76, 200, 228, 133, 0, 0, 0, 4, 1, 0, 0, 11, 0, 24, 0, 0, 0, 0, 0, 1, 0, 0, 0, 164, 129, 0, 0, 0, 0, 100, 121, 110, 116, 101, 115, 116, 46, 116, 120, 116, 85, 84, 5, 0, 3, 225, 134, 77, 106, 117, 120, 11, 0, 1, 4, 232, 3, 0, 0, 4, 100, 0, 0, 0, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 81, 0, 0, 0, 202, 0, 0, 0, 0, 0]
+
+# Copy stored and deflated entries into the same list, with an ordinary
+# chunk in between. The directory and records match an all-chunk writer.
+expect {
+	input = Zip.create([{ path: "a", content: [1, 2, 3] }, { path: "b", content: List.repeat(9, 1_000) }], Balanced)?
+	entries = Zip.entries(input)?
+	first = Zip.compressed(input, entries.get(0)?)?
+	last = Zip.compressed(input, entries.get(1)?)?
+	middle = Content({ path: "c", content: [4, 5, 6] })
+	one = Zip.add(Zip.writer({}), Copied(first))?
+	two = Zip.add(one.writer, middle)?
+	three = Zip.add(two.writer, Copied(last))?
+	start = Zip.add_copied_into(Zip.writer({}), first, List.with_capacity(input.len()))?
+	next = Zip.add(start.writer, middle)?
+	end = Zip.add_copied_into(next.writer, last, start.bytes.concat(next.chunk))?
+	expected = one.chunk.concat(two.chunk).concat(three.chunk).concat(Zip.finish(three.writer))
+	end.bytes.concat(Zip.finish(end.writer)) == expected
+		and Zip.add_copied_into(end.writer, first, end.bytes).map_ok(|_| {}) == Err(DuplicatePath("a"))
+}
+
+## Repacking an indexed archive retains original order and write semantics.
+expect {
+	parts = [{ path: "keep", content: List.repeat(42.U8, 500) }, { path: "omit", content: [1] }, { path: "replace", content: [2] }, { path: "last", content: [3] }]
+	original = Zip.create(parts, Balanced)?
+	listed = Zip.read_directory(original)?
+	first = listed.entries().get(0)?
+	last = listed.entries().get(3)?
+	one = Zip.add(Zip.writer({}), Copied(Zip.compressed(original, first)?))?
+	two = Zip.add(one.writer, Content({ path: "replace", content: [8, 9] }))?
+	three = Zip.add(two.writer, Copied(Zip.compressed(original, last)?))?
+	expected = one.chunk.concat(two.chunk).concat(three.chunk).concat(Zip.finish(three.writer))
+	actual = listed.repack(
+		|at, entry| match (at, entry.path) {
+			(1, "omit") => Remove
+			(2, "replace") => Replace([8, 9])
+			_ => Keep
+		},
+		Balanced,
+	)?
+	Zip.entries(original) == Ok(listed.entries()) and actual == expected and Zip.extract(actual) == Ok([{ path: "keep", content: List.repeat(42.U8, 500) }, { path: "replace", content: [8, 9] }, { path: "last", content: [3] }])
+}
+
+# Copying checks the source range before the stored size, and accepts an
+# empty range exactly at the end of the source.
+expect {
+	archive = Zip.create([{ path: "stored", content: [1] }], None)?
+	entry = Zip.entries(archive)?.first()?
+	past_end = { ..entry, data_offset: archive.len() }
+	overflowing = { ..entry, data_offset: U64.highest, uncompressed_size: 2 }
+	empty = { ..past_end, compressed_size: 0, uncompressed_size: 0 }
+	Zip.compressed(archive, past_end).map_ok(|_| {}) == Err(TruncatedArchive)
+		and Zip.compressed(archive, overflowing).map_ok(|_| {}) == Err(TruncatedArchive)
+		and Zip.compressed(archive, empty).is_ok()
+}
+
+# The cursor validates only the entry it writes and never renumbers records.
+expect {
+	good = { method: compression_method_store, crc: Crc32.checksum([1]), filename: "a".to_utf8(), data: [1], declared: 1 }
+	bad = { ..good, filename: "b".to_utf8(), declared: 2 }
+	archive = build_records_archive([good, bad, { ..good, filename: "c".to_utf8() }])
+	directory = Zip.read_directory(archive)?
+	(first, after_first) = directory.repack_cursor(None).next(|at, _| if (at == 0) Keep else crash "the cursor evaluated a future entry")?
+	failed = after_first.next(|_, _| Keep).map_ok(|_| {})
+	(third, after_third) = after_first.next(|at, _| if (at == 1) Remove else if (at == 2) Replace([7]) else crash "unexpected source index")?
+	(central, done) = after_third.next(|_, _| crash "there are no more entries")?
+	failed == Err(CannotCopy(SizeMismatch({ path: "b", declared: 2 })))
+		and directory.repack(|_, _| Keep, None).map_ok(|_| {}) == failed
+		and Zip.extract(first.concat(third).concat(central)) == Ok([{ path: "a", content: [1] }, { path: "c", content: [7] }])
+		and done.next(|_, _| crash "the cursor is exhausted").map_ok(|_| {}) == Err(NoMore)
+}
+
+## Appending new entries in place gives the same bytes as writing chunks.
+expect {
+	first = { path: "first", content: List.repeat(42.U8, 2048) }
+	second = { path: "second", content: [1, 2, 3] }
+	initial = Zip.writer({})
+	ordinary = Zip.add(initial, Content(first))?
+	last = Zip.add(ordinary.writer, Content(second))?
+	expected = ordinary.chunk.concat(last.chunk).concat(Zip.finish(last.writer))
+	start = Zip.add_content_into(initial, first, [])?
+	end = Zip.add_content_into(start.writer, second, start.bytes)?
+	actual = end.bytes.concat(Zip.finish(end.writer))
+	actual == expected
+		and Zip.extract(actual) == Ok([first, second])
+		and Zip.add_content_into(end.writer, first, end.bytes).map_ok(|_| {}) == Err(DuplicatePath("first"))
+}
+
+## Bulk repacking preserves selector positions with removals before and
+## after the central-directory reservation point.
+expect {
+	parts = List.repeat({}, 1024).map_with_index(|_, at| { path: "entry-${at.to_str()}", content: [] })
+	source = Zip.create(parts, None)?
+	directory = Zip.read_directory(source)?
+	[64, 256].all(
+		|kept| {
+			replaced_at = kept + 16
+			select = |at, _| if (at < kept) Keep else if (at == replaced_at) Replace([8]) else Remove
+			repacked = directory.repack(select, None)
+			selected = parts.take_first(kept).append({ path: "entry-${replaced_at.to_str()}", content: [8] })
+			match Zip.create(selected, None) {
+				Ok(expected) => repacked == Ok(expected)
+				Err(_) => False
+			}
+		},
+	) and directory.repack(|_, _| Keep, None) == Ok(source)
+}
+
+expect {
+	parts = [{ path: "A.bin", content: [1] }, { path: "é.bin", content: [2] }]
+	bytes = Zip.create(parts, None)?
+	{ directory, .. } = Zip.read_ascii_caseless_directory(bytes, |_, _, _, _| Ok({}))?
+	conflict = Zip.create(parts.append({ path: "a.bin", content: [3] }), None)?
+	case_result = match Zip.read_ascii_caseless_directory(conflict, |_, _, _, _| Ok({})) {
+		Err(CaseClash({ directory: exact, at })) => at == 2 and Zip.entries(conflict) == Ok(exact.entries())
+		_ => False
+	}
+	directory.position("a.bin") == Ok(0)
+		and directory.position("é.bin") == Ok(1)
+		and directory.position("É.bin") == Err(KeyNotFound)
+		and Zip.entries(bytes) == Ok(directory.directory().entries())
+		and directory.directory().repack(|_, _| Keep, None) == Ok(bytes)
+		and Zip.read_directory(conflict).is_ok()
+		and case_result
+}
+
+expect {
+	parts = [{ path: "Aa", content: [1] }, { path: "B", content: [2] }, { path: "Cc", content: [3] }]
+	bytes = Zip.create(parts, None)?
+	case_alias = Zip.create(parts.append({ path: "aa", content: [4] }), None)?
+	inspect = |length, method, compressed, uncompressed|
+		if (method == Stored and compressed == 1 and uncompressed == 1) Err(length) else Ok({})
+	result = Zip.read_ascii_caseless_directory(bytes, inspect)?
+	clashes = match Zip.read_ascii_caseless_directory(case_alias, inspect) {
+		Err(CaseClash({ at, .. })) => at == 3
+		_ => False
+	}
+	result.validation == Err({ at: 0, issue: 2 })
+		and result.directory.position("cc") == Ok(2)
+		and result.directory.directory().entries().len() == 3
+		and clashes
+}
+
+## Raw and string keys agree at each packed width and on both sides of the
+## width boundary, including upper/lower ASCII and untouched Unicode.
+expect {
+	widths = List.repeat({}, 21).map_with_index(|_, at| 14 + at)
+	widths.all(
+		|width| {
+			middle = "b".repeat(width - 4)
+			path = "AÉ".concat(middle).concat("Z")
+			folded = "aÉ".concat(middle).concat("z")
+			changed_unicode = "aé".concat(middle).concat("z")
+			changed_suffix = "aÉ".concat(middle).concat("x")
+			header = [0x51, 0x52, 0x53]
+			bytes = header.concat(path.to_utf8()).concat([0x41, 0xFF])
+			key = CaselessKey.from_archive(path, bytes, header.len())
+			d = Dict.single(key, {})
+			path.count_utf8_bytes() == width
+				and key == CaselessKey.from_path(path)
+				and d.contains(CaselessKey.from_path(folded))
+				and !d.contains(CaselessKey.from_path(changed_unicode))
+				and !d.contains(CaselessKey.from_path(changed_suffix))
+				and !d.contains(CaselessKey.from_path(folded.concat("b")))
+		},
+	)
+}
+
+## At wider packed widths, every position remains significant after folding.
+expect {
+	widths = List.repeat({}, 8).map_with_index(|_, at| 24 + at)
+	widths.all(
+		|width| {
+			path = "A".repeat(width)
+			header = [0x51, 0x52, 0x53]
+			bytes = header.concat(path.to_utf8()).concat([0x41, 0xFF])
+			index = Dict.single(CaselessKey.from_archive(path, bytes, header.len()), {})
+			positions = List.repeat({}, width).map_with_index(|_, at| at)
+			index.contains(CaselessKey.from_path("a".repeat(width)))
+				and positions.all(|at| !index.contains(CaselessKey.from_path("a".repeat(at).concat("b").concat("a".repeat(width - at - 1)))))
+		},
+	)
+}
+
+## Test the packed slot sentinel, wraparound, fingerprint collisions, and
+## exhausting the probe bound without consuming unrelated archive entries.
+expect {
+	bytes = Zip.create([{ path: "XL/media/A0000000.bin", content: [4] }], None)?
+	entries = Zip.entries(bytes)?
+	hash = 0x1234_5678_0000_0007.U64
+	occupied = List.repeat(0.U64, 8).set(7, 0x1234_5678_0000_0001)?
+	ordinal_probe(occupied, entries, "xl/MEDIA/a0000000.BIN", hash) == Found(0)
+		and ordinal_probe(occupied, entries, "xl/MEDIA/b0000000.BIN", hash) == EmptyAt(0)
+		and ordinal_probe(List.repeat(1.U64, 64), [], "missing", hash) == Exhausted
+}
+
+# Reference implementation for already-folded paths, reading one word at
+# a time and using a scalar tail even when a wider load is possible.
+ordinal_text_hash_reference : List(U8) -> U64
+ordinal_text_hash_reference = |bytes| {
+	length = bytes.len()
+	var $even = length.bitwise_xor(0xD6E8_FEB8_6659_FD93)
+	var $odd = 0xA076_1D64_78BD_642F.U64
+	var $at = 0.U64
+	while length - $at >= 8 {
+		word = U64.from_le_bytes(bytes, $at) ?? crash "roc-zip bug: path hash word out of bounds"
+		if $at % 16 == 0 {
+			$even = $even.bitwise_xor(word).times_wrap(0x9E37_79B9_7F4A_7C15)
+		} else {
+			$odd = $odd.bitwise_xor(word).times_wrap(0x1656_67B1_9E37_79F9)
+		}
+		$at = $at + 8
+	}
+	var $tail = 0.U64
+	var $shift = 0.U8
+	while $at < length {
+		byte = bytes.get($at) ?? crash "roc-zip bug: path hash byte out of bounds"
+		$tail = $tail.bitwise_or(byte.to_u64().shl_wrap($shift))
+		$shift = $shift + 8
+		$at = $at + 1
+	}
+	finish_ordinal_text_hash($even, $odd, $tail)
+}
+
+## Match the normalized text hash across every block and tail width.
+## Adjacent archive bytes never participate, even when they differ in case.
+expect {
+	pattern = [0x40, 'A', 'Z', 0x5B, 'a', 'z', 0xC3, 0x89, 0]
+	widths = List.repeat({}, 97).map_with_index(|_, at| at)
+	offsets = [0, 1, 7, 15]
+	widths.all(
+		|width| {
+			bytes = List.repeat({}, width).map_with_index(|_, at| pattern.get(at % pattern.len()) ?? 0)
+			folded = bytes.map(|byte| if (byte >= 'A' and byte <= 'Z') byte + 32 else byte)
+			reference_hash = ordinal_text_hash_reference(folded)
+			offsets.all(
+				|at| {
+					archive = List.repeat('Q', at).concat(bytes).concat([0xFF, 'Z', 0])
+					ordinal_text_hash(archive, at, width) == reference_hash
+				},
+			)
+		},
+	)
+}
+
+## Opening and querying names on either side of the packed widths form
+## identical hashes without constructing another normalized string.
+expect {
+	List.repeat({}, 38).map_with_index(|_, at| 5 + at).all(
+		|width| {
+			name = "AÉ".concat("Q".repeat(width - 4)).concat("Z")
+			folded = caseless_key_text(name)
+			bytes = [0x81, 'A', 0x00].concat(name.to_utf8()).concat(['B', 0xFF])
+			expected = ordinal_hash(CaselessKey.from_path(folded))
+			ordinal_hash_at(bytes, 3, width) == expected
+				and ordinal_hash_at(name.to_utf8(), 0, width) == expected
+		},
+	)
+		and ordinal_text_hash([65], 0, 1) != ordinal_text_hash([65, 0], 0, 2)
+		and ordinal_text_hash([65, 0, 0, 0, 0, 0, 0, 0], 0, 8) != ordinal_text_hash([65], 0, 1)
+}
+
+# A central filename error still precedes a missing ZIP64 field or bad
+# local header. A valid ordinary entry retains its metadata.
+expect {
+	archive = Zip.create([{ path: "é.bin", content: [1, 2, 3] }], None)?
+	central = find_central_directory(archive)?
+	at = central.offset
+	original = read_central_record(archive, at)?
+	sentinel = set_u32_le(archive, at + 20, 0xFFFF_FFFF)
+	bad_local = set_u32_le(archive, 0, 0)
+	bad_filename = |bytes| set_u8(bytes, at + central_header_len, 0xFF)
+	Zip.entries(archive) == Ok([original.entry])
+		and read_central_record(sentinel, at).map_ok(|_| {}) == Err(TruncatedArchive)
+		and read_central_record(bad_local, at).map_ok(|_| {}) == Err(InvalidSignature)
+		and read_central_record(bad_filename(sentinel), at).map_ok(|_| {}) == Err(InvalidFilename)
+		and read_central_record(bad_filename(bad_local), at).map_ok(|_| {}) == Err(InvalidFilename)
+}
+
+## A decoded current record is visible to the index only after admission.
+expect {
+	parts = [{ path: "XL/media/A0000000.bin", content: [1] }, { path: "xl/media/a0000000.bin", content: [2] }]
+	bytes = Zip.create(parts, None)?
+	records = Zip.entries(bytes)?
+	path = "XL/media/A0000000.bin"
+	alias = "xl/media/a0000000.bin"
+	hash = ordinal_hash_at(path.to_utf8(), 0, path.count_utf8_bytes())
+	slots = admit_ordinal(List.repeat(0.U64, 8), records.take_first(1), path, 0, hash)?
+	ordinal_probe(slots, records, alias, hash) == Found(0)
+		and admit_ordinal(slots, records, alias, 1, hash).map_ok(|_| {}) == Err(IndexCollision({ at: 1, path: alias }))
+}
+
+# A signature can be rejected as soon as its four bytes are present.
+# Valid signatures still need the full local filename and extra lengths.
+expect {
+	sigs = [local_file_header_sig, 0.U32]
+	offsets = [0.U64, 1, 7, 32]
+	lengths = List.from_iter((0..=30).iter())
+	sigs.all(
+		|signature| offsets.all(
+			|offset| lengths.all(
+				|length| {
+					header = encode_u32_le(signature).concat(List.repeat(0.U8, 22)).concat(encode_u32_le(0x1234_5678))
+					bytes = List.repeat(0xFE.U8, offset).concat(header.take_first(length))
+					expected = if length < 4 {
+						Err(TruncatedArchive)
+					} else if signature != local_file_header_sig {
+						Err(InvalidSignature)
+					} else if length < 30 {
+						Err(TruncatedArchive)
+					} else {
+						Ok(offset + local_header_len + 0x5678 + 0x1234)
+					}
+					local_data_offset(bytes, offset) == expected
+				},
+			),
+		),
+	)
+}
+
+# An offset-backed directory leaves entries and both repack paths unchanged.
+expect {
+	archive = Zip.create([{ path: "A.bin", content: [1] }, { path: "é.bin", content: [2] }], None)?
+	inspect = |length, _, _, _| if (length == 6) Err(length) else Ok({})
+	loaded = Zip.read_ascii_caseless_offset_directory(archive, inspect)?
+	directory = loaded.directory.directory()
+	cached = Zip.read_directory(archive)?
+	select = |at, _| if (at == 1) Replace([9]) else Keep
+	(first, after_first) = directory.repack_cursor(None).next(select)?
+	(second, after_second) = after_first.next(select)?
+	(central, done) = after_second.next(select)?
+	loaded.validation == Err({ at: 1, issue: 6 })
+		and loaded.directory.position("a.BIN") == Ok(0)
+		and loaded.directory.position("é.BIN") == Ok(1)
+		and loaded.directory.position("É.bin") == Err(KeyNotFound)
+		and directory.count() == 2
+		and directory.entry_at(1) == cached.entry_at(1)
+		and directory.entry_at(2) == Err(OutOfBounds)
+		and directory.entries() == cached.entries()
+		and directory.repack(select, None) == cached.repack(select, None)
+		and directory.repack(select, None) == Ok(first.concat(second).concat(central))
+		and done.next(select).map_ok(|_| {}) == Err(NoMore)
+}
+
+# When a case alias is seen first, the exact reader still wins on a later
+# malformed record or duplicate before returning the alias itself.
+expect {
+	first = { method: compression_method_store, crc: Crc32.checksum([1]), filename: "A".to_utf8(), data: [1], declared: 1 }
+	alias = { ..first, filename: "a".to_utf8() }
+	later = { ..first, filename: "z".to_utf8() }
+	valid = build_records_archive([first, alias, later])
+	exact_duplicate = build_records_archive([first, alias, first])
+	location = find_central_directory(valid)?
+	one = read_central_record(valid, location.offset)?
+	two = read_central_record(valid, one.next)?
+	invalid = set_u32_le(valid, two.next, 0)
+	check = |bytes| match Zip.read_ascii_caseless_offset_directory(bytes, |_, _, _, _| Err("observer")) {
+		Err(CaseClash({ directory, at })) => Case({ at, entries: directory.entries() })
+		Err(CannotRead(error)) => ZipError(error)
+		Ok(_) => NoClash
+	}
+	check(valid) == Case({ at: 1, entries: Zip.entries(valid)? })
+		and check(exact_duplicate) == ZipError(DuplicatePath("A"))
+		and check(invalid) == ZipError(InvalidSignature)
+}
+
+# Check every position in names ending before, on, and after a vector boundary.
+expect {
+	widths = List.from_iter((0.U64..=64).iter())
+	widths.all(
+		|width| {
+			bytes = [0xFF.U8, 0xFF].concat(List.repeat('A', width)).append(0xFF)
+			valid = read_filename_length(bytes, 2, width) == read_filename(bytes, 2, width).map_ok(|_| width)
+			positions = List.repeat({}, width).map_with_index(|_, index| index)
+			valid and positions.all(
+				|index| {
+					invalid = bytes.set(index + 2, 0xFF) ?? crash "roc-zip bug: test filename byte out of bounds"
+					read_filename_length(invalid, 2, width) == Err(InvalidFilename)
+						and read_filename_length(invalid, 2, width) == read_filename(invalid, 2, width).map_ok(|_| width)
+				},
+			)
+		},
+	)
+}
+
+# Filename diagnostics take priority over bad ZIP64 sizes or local signatures.
+expect {
+	bytes = Zip.create([{ path: "xl/media/é-long-archive-name.bin", content: [1] }], None)?
+	location = find_central_directory(bytes)?
+	bad_name = set_u8(bytes, location.offset + central_header_len + 1, 0xFF)
+	bad_local = set_u32_le(bad_name, 0, 0)
+	bad_extra = set_u32_le(bad_name, location.offset + 20, 0xFFFF_FFFF)
+	check = |archive| match Zip.read_ascii_caseless_offset_directory(archive, |_, _, _, _| Ok({})) {
+		Err(CannotRead(InvalidFilename)) => Bool.True
+		_ => Bool.False
+	}
+	check(bad_local) and check(bad_extra)
+}
+
+# Full raw byte comparison folds ASCII letters and preserves Unicode.
+expect {
+	path = "XL/media/long-É-uncompressed-resource.bin"
+	alias = "xl/MEDIA/long-É-uncompressed-resource.BIN"
+	distinct = "xl/MEDIA/long-é-uncompressed-resource.BIN"
+	make = |name| { method: compression_method_store, crc: Crc32.checksum([1]), filename: name.to_utf8(), data: [1], declared: 1 }
+	observe = |_, _, _, _| Ok({})
+	clash = Zip.read_ascii_caseless_offset_directory(build_records_archive([make(path), make(alias)]), observe)
+	directory = Zip.read_ascii_caseless_offset_directory(build_records_archive([make(path), make(distinct)]), observe)?
+	is_clash = match clash {
+		Err(CaseClash({ at, .. })) => at == 1
+		_ => Bool.False
+	}
+	is_clash and directory.directory.position(alias) == Ok(0) and directory.directory.position(distinct) == Ok(1)
+}
+
+# Both dense and sparse offset-backed selections produce the same bytes as
+# the materialized directory, including across the reserve sampling point.
+expect {
+	parts = List.repeat({}, 1028).map_with_index(|_, at| { path: "Part-${at.to_str()}", content: [at.to_u8_wrap()] })
+	source = Zip.create(parts, None)?
+	eager = Zip.read_directory(source)?
+	compact = Zip.read_ascii_caseless_offset_directory(source, |_, _, _, _| Ok({}))?
+	directory = compact.directory.directory()
+	dense = |at, _| if (at == 257) Replace([8, 9]) else if (at == 700) Remove else Keep
+	sparse = |at, _| if (at == 7) Keep else if (at == 300) Replace([10]) else Remove
+	directory.repack(|_, _| Keep, None) == eager.repack(|_, _| Keep, None)
+		and directory.repack(dense, None) == eager.repack(dense, None)
+		and directory.repack(sparse, None) == eager.repack(sparse, None)
+		and directory.repack_all(None) == eager.repack_all(None)
+		and directory.repack_all(None) == directory.repack(|_, _| Keep, None)
+}
+
+# Both raw and eager names produce identical fresh headers and copied bytes.
+expect {
+	parts = [{ path: "plain", content: [8] }, { path: "XL/media/É😀.bin", content: List.repeat(4.U8, 256) }]
+	var $parity = Bool.True
+	for compression in [None, Balanced] {
+		source = Zip.create(parts, compression)?
+		eager = Zip.read_directory(source)?
+		compact = Zip.read_ascii_caseless_offset_directory(source, |_, _, _, _| Ok({}))?
+		directory = compact.directory.directory()
+		$parity = $parity and eager.repack_all(Fastest) == eager.repack(|_, _| Keep, Fastest)
+			and directory.repack_all(Fastest) == eager.repack_all(Fastest)
+	}
+	$parity
+}
+
+# The all-Keep cursor returns the same entry and central chunks as the
+# generic selector for offset and eager directories.
+expect {
+	parts = [{ path: "A.bin", content: [8] }, { path: "XL/media/É😀.bin", content: List.repeat(4.U8, 256) }]
+	archive = Zip.create(parts, Balanced)?
+	eager = Zip.read_directory(archive)?
+	compact = Zip.read_ascii_caseless_offset_directory(archive, |_, _, _, _| Ok({}))?
+	directory = compact.directory.directory()
+	keep = |_, _| Keep
+	(first, after_first) = directory.repack_cursor(Balanced).next(keep)?
+	(second, after_second) = after_first.next(keep)?
+	(central, done) = after_second.next(keep)?
+	var $parity = done.next(keep).map_ok(|_| {}) == Err(NoMore)
+	for input in [directory, eager] {
+		(raw_first, raw_after_first) = input.repack_cursor(Balanced).next_keep()?
+		(raw_second, raw_after_second) = raw_after_first.next_keep()?
+		(raw_central, raw_done) = raw_after_second.next_keep()?
+		$parity = $parity and raw_first == first and raw_second == second and raw_central == central
+			and raw_done.next_keep().map_ok(|_| {}) == Err(NoMore)
+	}
+	$parity
+}
+
+# The first selected copy failure still wins over later entry failures.
+expect {
+	first = { method: compression_method_store, crc: Crc32.checksum([1]), filename: "a".to_utf8(), data: [1], declared: 1 }
+	earlier = { ..first, filename: "b".to_utf8(), declared: 2 }
+	later = { ..first, filename: "c".to_utf8(), declared: 3 }
+	source = build_records_archive([first, earlier, later])
+	loaded = Zip.read_ascii_caseless_offset_directory(source, |_, _, _, _| Ok({}))?
+	directory = loaded.directory.directory()
+	keep = |_, _| Keep
+	skip = |at, _| if (at == 1) Remove else Keep
+	directory.repack(keep, None) == Err(CannotCopy(SizeMismatch({ path: "b", declared: 2 })))
+		and directory.repack_all(None) == directory.repack(keep, None)
+		and directory.repack(skip, None) == Err(CannotCopy(SizeMismatch({ path: "c", declared: 3 })))
+}
+
+# An empty name has higher priority than a stored-size mismatch on that
+# entry. An earlier mismatch still wins over a later empty name.
+expect {
+	first = { method: compression_method_store, crc: Crc32.checksum([1]), filename: "".to_utf8(), data: [1], declared: 2 }
+	second = { ..first, filename: "b".to_utf8() }
+	tests = [
+		([first, second], Err(CannotWrite(EmptyPath("")))),
+		([second, first], Err(CannotCopy(SizeMismatch({ path: "b", declared: 2 })))),
+	]
+	var $parity = Bool.True
+	for test in tests {
+		(parts, expected) = test
+		archive = build_records_archive(parts)
+		compact = Zip.read_ascii_caseless_offset_directory(archive, |_, _, _, _| Ok({}))?
+		directory = compact.directory.directory()
+		cursor = directory.repack_cursor(None)
+		$parity = $parity and directory.repack_all(None) == expected
+			and directory.repack_all(None) == directory.repack(|_, _| Keep, None)
+			and cursor.next_keep().map_ok(|_| []) == expected
+			and cursor.next_keep().map_ok(|_| {}) == cursor.next(|_, _| Keep).map_ok(|_| {})
+	}
+	$parity
+}
+
+# Reusing a short workspace across payload boundaries preserves archive bytes.
+expect {
+	sizes = [0.U64, 31, 32, 512, 16_384, 16_385, 1024, 63, 32, 16_384, 31]
+	entries = sizes.map_with_index(|size, index| {
+		content = List.repeat({}, size).map_with_index(|_, at| ((at * (index + 1)) % 17).to_u8_wrap())
+		{ path: "folder/entry-${index.to_str()}", content }
+	})
+	[None, Fastest, Balanced, Smallest].all(|compression| {
+		var $writer = match compression {
+			None => Zip.writer({ compression: None })
+			Fastest => Zip.writer({ compression: Fastest })
+			Balanced => Zip.writer({ compression: Balanced })
+			Smallest => Zip.writer({ compression: Smallest })
+		}
+		var $bytes = []
+		for entry in entries {
+			added = match Zip.add($writer, Content(entry)) {
+				Ok(result) => result
+				Err(_) => return False
+			}
+			$writer = added.writer
+			$bytes = $bytes.concat(added.chunk)
+		}
+		Zip.create(entries, compression) == Ok($bytes.concat(Zip.finish($writer)))
+	})
+}
