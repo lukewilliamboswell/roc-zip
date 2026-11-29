@@ -986,9 +986,9 @@ DirectoryCursor :: { source : IndexedDirectory, compression : Zip.Compression, a
 	next : DirectoryCursor, (U64, Zip.Entry -> [Keep, Replace(List(U8)), Remove]) -> Try((List(U8), DirectoryCursor), [NoMore, CannotCopy(Zip.ExtractError), CannotWrite(Zip.CreateError)])
 	next = |{ source, compression, at, dir }, select| {
 		var $cursor = at
-		limit = source.count()
+		limit = IndexedDirectory.count(source)
 		while $cursor < limit {
-			entry = source.entry_at($cursor) ?? crash "ZIP cursor index is out of bounds"
+			entry = IndexedDirectory.entry_at(source, $cursor) ?? crash "ZIP cursor index is out of bounds"
 			action = select($cursor, entry)
 			$cursor = $cursor + 1
 			match action {
